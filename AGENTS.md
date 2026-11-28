@@ -548,7 +548,7 @@ Widget catalog, by module:
 - `core/queue.d`: `BlockingQueue`.
 - `core/math3d.d`: vectors and matrices.
 
-### Files and external changes (v0.25, #783 phases 1-2)
+### Files and external changes (v0.25, #783 phases 1-2; watch service #1301, #1307)
 
 - `core/filewatch.d` (#1275): `FileState` (exists, size, modification time, file id, optional CRC-64 checksum),
   read by path or from an open file; `compareTo()` gives a `FileChangeKind` (`unchanged`, `modified`, `deleted`,
@@ -573,6 +573,15 @@ Widget catalog, by module:
   #1290). Bar buttons go to `messageAction` first, then `handleExternalChangeAction()`; Save/Overwrite call
   `saveAfterExternalChange()` (SourceEdit: `save(fn)`, which keeps the file name when saving fails, #1291).
   Messages in `std_{en,ru,pl}.ini`.
+- `FileWatchService` (`core/filewatch.d`, #1301, #1303): file and directory subscriptions, polling backend (a
+  daemon thread, or `FileWatchMode.manual` with `poll()`), settle time, delivery on the target window's UI thread
+  with a recheck there; the platform sets the default target, cancels a window's subscriptions when it is destroyed
+  and stops the service on exit. `checkNow()` on window activation in thread mode (#1307). Directory baselines come from the
+  first scan after subscribing. Tests use `FileWatchMode.manual`, `settleTime = Duration.zero` and two `poll()`
+  calls per change, with a target that queues `executeInUiThread` runnables.
+- EditBox subscribes to its file (#1307, `ContentFileWatch`, `fileWatchAction()`) while the mode isn't `ignore`
+  and it is in a window (synced when drawn, focused, after checks, on load/reload/save); the handler calls
+  `checkExternalChange()`.
 - i18n: an application's `<lang>.ini` is loaded after `std_<lang>.ini` and overrides the same keys (DlangIDE uses
   this for es/cs/de translations of library strings).
 

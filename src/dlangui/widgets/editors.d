@@ -40,6 +40,8 @@ import std.algorithm;
 import std.conv : to;
 import dlangui.core.streams;
 import dlangui.core.stdaction : StandardAction, ACTION_CANCEL, ACTION_CLOSE, ACTION_IGNORE;
+import dlangui.core.events : CustomEventTarget;
+import dlangui.core.filewatch : FileChange, FileChangeHandler, FileWatchService, FileWatchSubscription;
 
 /// Modified state change listener
 interface ModifiedStateListener {
@@ -2453,6 +2455,268 @@ bool keepsExternalChangeMessage(ExternalChangeReaction shown, ExternalChangeReac
         && (next == ExternalChangeReaction.notifyChanged || next == ExternalChangeReaction.notifyConflict);
 }
 
+/// what an EditBox does with its `FileWatchService` subscription (#1307); see fileWatchAction
+enum FileWatchAction {
+    /// nothing: no subscription, none wanted, or the service ended it for this window
+    none,
+    /// keep the subscription; its baseline follows the content's file state
+    keep,
+    /// subscribe to the content's file
+    subscribe,
+    /// cancel the subscription
+    cancel,
+    /// cancel the subscription (another file, another window) and subscribe to the content's file
+    resubscribe,
+}
+
+/**
+What an editor does with its file subscription (#1307): it watches the file of its content while external changes
+are checked (mode not `ignore`), the content has a file and the editor is in a window (changes are delivered on the UI
+thread of the window).
+
+watching: it has a subscription; cancelled: the service cancelled it (its window is being destroyed, or the service
+was shut down); sameWindow: the subscription delivers to the editor's window; watchedPath: the content's file path
+when it subscribed; filePath: the content's file path now; inWindow: the editor is in a window.
+
+A subscription the service cancelled isn't made again for the same window: a save in the window's `onClose` would
+otherwise subscribe again, and start a new service, while the window is destroyed.
+*/
+FileWatchAction fileWatchAction(bool watching, bool cancelled, bool sameWindow, string watchedPath,
+        ExternalChangeMode mode, string filePath, bool inWindow) @safe pure nothrow @nogc {
+    if (mode == ExternalChangeMode.ignore || !filePath.length || !inWindow)
+        return watching ? FileWatchAction.cancel : FileWatchAction.none;
+    if (watching && sameWindow) {
+        if (cancelled)
+            return FileWatchAction.none;
+        if (watchedPath == filePath)
+            return FileWatchAction.keep;
+    }
+    return watching ? FileWatchAction.resubscribe : FileWatchAction.subscribe;
+}
+
+unittest {
+    alias A = FileWatchAction;
+    alias M = ExternalChangeMode;
+    // no subscription
+    assert(fileWatchAction(false, false, false, null, M.ignore, "a.d", true) == A.none);
+    assert(fileWatchAction(false, false, false, null, M.notify, null, true) == A.none);
+    assert(fileWatchAction(false, false, false, null, M.notify, "a.d", false) == A.none); // once in a window
+    assert(fileWatchAction(false, false, false, null, M.notify, "a.d", true) == A.subscribe);
+    assert(fileWatchAction(false, false, false, null, M.reloadUnmodified, "a.d", true) == A.subscribe);
+    // subscribed to the content's file in the editor's window
+    assert(fileWatchAction(true, false, true, "a.d", M.notify, "a.d", true) == A.keep);
+    assert(fileWatchAction(true, false, true, "a.d", M.ignore, "a.d", true) == A.cancel); // switched off
+    assert(fileWatchAction(true, false, true, "a.d", M.notify, null, true) == A.cancel); // no file any more
+    assert(fileWatchAction(true, false, false, "a.d", M.notify, "a.d", false) == A.cancel); // out of the window
+    // another file (load, Save As), another window
+    assert(fileWatchAction(true, false, true, "a.d", M.notify, "b.d", true) == A.resubscribe);
+    assert(fileWatchAction(true, false, false, "a.d", M.notify, "a.d", true) == A.resubscribe);
+    // cancelled by the service: not again for the same window (destroyed, shut down), but in another one
+    assert(fileWatchAction(true, true, true, "a.d", M.notify, "a.d", true) == A.none);
+    assert(fileWatchAction(true, true, true, "a.d", M.notify, "b.d", true) == A.none);
+    assert(fileWatchAction(true, true, false, "a.d", M.notify, "a.d", true) == A.resubscribe);
+    assert(fileWatchAction(true, true, true, "a.d", M.notify, "a.d", false) == A.cancel);
+}
+
+/**
+A `FileWatchService` subscription to the file of an `EditableContent` (#1307), kept as `fileWatchAction` says: made
+while external changes are checked and the content has a file, moved to another file, cancelled; its baseline follows
+the content's file state, so the content's own saves and reloads aren't reported. Used by EditBox; call `cancel()`
+when done.
+*/
+struct ContentFileWatch {
+    private FileWatchSubscription _subscription;
+    private string _path; // the content's file path when subscribed
+    private FileState _given; // the content's file state when the subscription last got its baseline
+    private bool _givenUncertain; // ... and whether it was uncertain
+
+    @disable this(this);
+
+    /// the subscription, or null
+    @property FileWatchSubscription subscription() { return _subscription; }
+
+    /**
+    Subscribes, cancels, moves the subscription or updates its baseline for the content's file as it is now. target:
+    the window whose UI thread runs handler, null while the editor isn't in a window (a subscription isn't made then,
+    and one made before is cancelled).
+    */
+    void sync(EditableContent content, ExternalChangeMode mode, CustomEventTarget target, FileChangeHandler handler) {
+        string path = content.fileState.path;
+        final switch (fileWatchAction(_subscription !is null, _subscription && _subscription.cancelled,
+                _subscription && target && _subscription.target is target, _path, mode, path, target !is null)) {
+            case FileWatchAction.none:
+                break;
+            case FileWatchAction.keep:
+                if (_given != content.fileState || _givenUncertain != content.fileStateUncertain)
+                    _subscription.update(takeBaseline(content));
+                break;
+            case FileWatchAction.cancel:
+                cancel();
+                break;
+            case FileWatchAction.subscribe:
+            case FileWatchAction.resubscribe:
+                cancel();
+                _path = path;
+                _subscription = FileWatchService.instance.watchFile(takeBaseline(content), handler, target);
+                break;
+        }
+    }
+
+    /// cancels the subscription (idempotent)
+    void cancel() {
+        if (_subscription)
+            _subscription.cancel();
+        _subscription = null;
+        _path = null;
+        _given = FileState.init;
+        _givenUncertain = false;
+    }
+
+    // the subscription's baseline for the content's file state; an uncertain state (the file changed while it was
+    // read or saved) may already equal the disk although the content differs: a baseline with only the path, so the
+    // next scan reports the file and the editor's check decides by content
+    private FileState takeBaseline(EditableContent content) {
+        _given = content.fileState;
+        _givenUncertain = content.fileStateUncertain;
+        if (!_givenUncertain)
+            return _given;
+        FileState unsure;
+        unsure.path = _given.path;
+        return unsure;
+    }
+}
+
+// an editor's subscription follows its content: the content's own save isn't reported, another program's change is;
+// Keep, another file, the mode switched off (#1307)
+unittest {
+    import core.sync.mutex : Mutex;
+    import core.time : Duration;
+    import dlangui.core.events : CustomEvent;
+    import dlangui.core.filewatch : FileChangeKind, FileWatchMode;
+    import std.conv : to;
+    import std.file : exists, remove, tempDir, write;
+    import std.path : baseName, buildPath;
+    import std.process : thisProcessID;
+    static final class Target : CustomEventTarget {
+        private Mutex _m;
+        private void delegate()[] _queue;
+        this() { _m = new Mutex(); }
+        void postEvent(CustomEvent event) { assert(0, "not used"); }
+        void executeInUiThread(void delegate() runnable) {
+            _m.lock();
+            _queue ~= runnable;
+            _m.unlock();
+        }
+        void run() {
+            _m.lock();
+            auto q = _queue;
+            _queue = null;
+            _m.unlock();
+            foreach (r; q)
+                r();
+        }
+    }
+    if (FileWatchService.hasInstance)
+        return; // the test sets the process's service to manual mode
+    scope (exit) FileWatchService.shutdown();
+    auto svc = FileWatchService.instance;
+    svc.mode = FileWatchMode.manual;
+    svc.settleTime = Duration.zero;
+    string prefix = buildPath(tempDir, "dlangui-editor-watch-" ~ to!string(thisProcessID));
+    string fn = prefix ~ "-a.txt", fn2 = prefix ~ "-b.txt";
+    write(fn, "one\n");
+    write(fn2, "other\n");
+    scope (exit) {
+        if (exists(fn)) remove(fn);
+        if (exists(fn2)) remove(fn2);
+    }
+    auto target = new Target();
+    const(FileChange)[] reported;
+    size_t calls;
+    void handler(FileWatchSubscription s, const(FileChange)[] changes) {
+        calls++;
+        reported = changes;
+    }
+    // poll twice (a change is reported once it settled), then run the deliveries; returns the handler calls
+    size_t check() {
+        calls = 0;
+        svc.poll();
+        svc.poll();
+        target.run();
+        return calls;
+    }
+    auto content = new EditableContent(true);
+    scope (exit) destroy(content);
+    assert(content.load(fn));
+    ContentFileWatch w;
+    scope (exit) w.cancel();
+    w.sync(content, ExternalChangeMode.notify, null, &handler);
+    assert(w.subscription is null); // not in a window yet
+    w.sync(content, ExternalChangeMode.notify, target, &handler);
+    assert(w.subscription !is null && w.subscription.target is target);
+    assert(check() == 0);
+    // the content's own save: the baseline follows, nothing is reported
+    content.text = "two lines\n"d;
+    assert(content.save());
+    w.sync(content, ExternalChangeMode.notify, target, &handler);
+    assert(check() == 0);
+    // another program's change is reported, once
+    write(fn, "changed by another program\n");
+    assert(check() == 1 && reported.length && reported[$ - 1].kind == FileChangeKind.modified);
+    assert(check() == 0);
+    // Keep: the file as it is now is the baseline
+    assert(content.acceptExternalState());
+    w.sync(content, ExternalChangeMode.notify, target, &handler);
+    assert(check() == 0);
+    // another file: the subscription moves
+    FileWatchSubscription first = w.subscription;
+    assert(content.load(fn2));
+    w.sync(content, ExternalChangeMode.notify, target, &handler);
+    assert(first.cancelled && w.subscription !is first && baseName(w.subscription.path) == baseName(fn2));
+    assert(svc.watchedPathCount == 1);
+    write(fn, "the old file again\n");
+    assert(check() == 0);
+    // switched off: cancelled
+    FileWatchSubscription second = w.subscription;
+    w.sync(content, ExternalChangeMode.ignore, target, &handler);
+    assert(second.cancelled && w.subscription is null && svc.watchedPathCount == 0);
+    // the window is destroyed (the service cancels its subscriptions): not made again for it, e.g. by a save in
+    // its onClose; in another window it is
+    w.sync(content, ExternalChangeMode.notify, target, &handler);
+    FileWatchSubscription third = w.subscription;
+    FileWatchService.cancelTarget(target);
+    assert(third.cancelled && svc.watchedPathCount == 0);
+    assert(content.save());
+    w.sync(content, ExternalChangeMode.notify, target, &handler);
+    assert(w.subscription is third && svc.watchedPathCount == 0);
+    auto target2 = new Target();
+    w.sync(content, ExternalChangeMode.notify, target2, &handler);
+    assert(w.subscription !is third && w.subscription.target is target2 && !w.subscription.cancelled);
+    // moved to another window while subscribed: follows; out of a window: cancelled
+    FileWatchSubscription fourth = w.subscription;
+    w.sync(content, ExternalChangeMode.notify, target, &handler);
+    assert(fourth.cancelled && w.subscription.target is target && svc.watchedPathCount == 1);
+    FileWatchSubscription fifth = w.subscription;
+    w.sync(content, ExternalChangeMode.notify, null, &handler);
+    assert(fifth.cancelled && w.subscription is null && svc.watchedPathCount == 0);
+    // an uncertain state (the file kept changing while it was read) may equal the disk: reported for a check. The
+    // writer shares the file (as fopen does): Windows refuses std.file.write while the file is open for reading
+    {
+        import std.stdio : File;
+        int n;
+        EditableContent.testHookAfterRead = (int attempt) {
+            auto f = File(fn, "wb");
+            f.rawWrite("changing " ~ to!string(n++));
+            f.close();
+        };
+        scope (exit) EditableContent.testHookAfterRead = null;
+        assert(content.load(fn) && content.fileStateUncertain);
+    }
+    w.sync(content, ExternalChangeMode.notify, target, &handler);
+    assert(check() == 1);
+    assert(check() == 0);
+}
+
 /// handles clicks on EditorMessageBar buttons; messageId is the id passed to EditBox.showMessage
 interface EditorMessageActionHandler {
     /// return true if handled; otherwise the action is dispatched as usual (except Ignore and Close)
@@ -2860,11 +3124,32 @@ class EditBox : EditWidgetBase {
 
     ~this() {
         if (inGCFinalizer()) return; // finalized by the GC: a leak, touch nothing (#975)
+        _fileWatch.cancel();
         if (_findPanel) {
             destroy(_findPanel);
             _findPanel = null;
         }
     }
+
+    override void onContentChange(EditableContent content, EditOperation operation, ref TextRange rangeBefore,
+            ref TextRange rangeAfter, Object source) {
+        super.onContentChange(content, operation, rangeBefore, rangeAfter, source);
+        // reloaded, saved: the subscription follows (#1307); the content's file state is set before it notifies
+        if (operation.action == EditAction.Reload || operation.action == EditAction.SaveContent)
+            syncFileWatch();
+        // loaded (another file, or the same one again): load(filename) notifies before it sets the file's state,
+        // so the subscription follows right after
+        if (operation.action == EditAction.ReplaceContent) {
+            if (window) {
+                if (!_fileWatchSyncTimer)
+                    _fileWatchSyncTimer = setTimer(1);
+            } else {
+                syncFileWatch(); // not in a window: a subscription made before is cancelled
+            }
+        }
+    }
+
+    protected ulong _fileWatchSyncTimer; // syncFileWatch() after a load
 
     protected int _firstVisibleLine;
 
@@ -3663,6 +3948,11 @@ class EditBox : EditWidgetBase {
         if (id && id == _externalChangeCheckTimer) {
             _externalChangeCheckTimer = 0;
             checkExternalChange();
+            return false;
+        }
+        if (id && id == _fileWatchSyncTimer) {
+            _fileWatchSyncTimer = 0;
+            syncFileWatch();
             return false;
         }
         if (id == _collectMatchesTimer) {
@@ -4479,6 +4769,7 @@ class EditBox : EditWidgetBase {
     override void onDraw(DrawBuf buf) {
         if (visibility != Visibility.Visible)
             return;
+        syncFileWatch(); // editors are often loaded before they are added to a window (#1307)
         super.onDraw(buf);
         foreach (ref p; _panels)
             if (p.widget.visibility == Visibility.Visible)
@@ -4610,6 +4901,12 @@ class EditBox : EditWidgetBase {
     What the editor does when another program changes its file (#1280): ignore it, show a message, or reload text
     without unsaved changes at once. Text with unsaved changes always gets a message (Reload / Keep mine), a
     deleted file too (Save / Keep). Default: `defaultExternalChangeMode`.
+
+    Unless `ignore`, the file is checked when the editor gets the focus (also when its window is activated), before
+    a save (`checkBeforeSave()`), and when `FileWatchService` finds a change (#1307): the editor subscribes to its
+    file once it is in a window and has been drawn or has got the focus, so changes are found within the service's
+    poll interval also while it doesn't have the focus, or is in a tab hidden after it was shown. A tab that was
+    never shown (e.g. restored at start) is checked when it gets the focus.
     */
     @property ExternalChangeMode externalChangeMode() const {
         return _externalChangeModeSet ? _externalChangeMode : defaultExternalChangeMode;
@@ -4620,22 +4917,25 @@ class EditBox : EditWidgetBase {
         _externalChangeModeSet = true;
         if (mode == ExternalChangeMode.ignore)
             hideExternalChangeMessage();
+        syncFileWatch();
         return this;
     }
 
     /**
     Checks whether another program changed the file of the content (`EditableContent.checkExternalChange()`) and
     reacts as `externalChangeMode` says: reloads the text, or shows a message (#1280). Called when the editor gets
-    the focus, which includes the activation of its window; applications call it for editors that are visible
-    without the focus, or when a tab is selected.
+    the focus, which includes the activation of its window, and when `FileWatchService` reports a change of the
+    file (#1307); applications may call it too, e.g. when a tab is selected.
     */
     FileChangeKind checkExternalChange() {
         if (externalChangeMode == ExternalChangeMode.ignore || !_content.fileState.path.length) {
             hideExternalChangeMessage(); // e.g. the mode was switched off while a message was shown
+            syncFileWatch();
             return FileChangeKind.unchanged;
         }
         FileChangeKind kind = _content.checkExternalChange();
         applyExternalChangeReaction(externalChangeReaction(kind, _content.modified, externalChangeMode, false));
+        syncFileWatch();
         return kind;
     }
 
@@ -4653,6 +4953,7 @@ class EditBox : EditWidgetBase {
         FileChangeKind kind = _content.checkExternalChange();
         ExternalChangeReaction reaction = externalChangeReaction(kind, _content.modified, externalChangeMode, true);
         applyExternalChangeReaction(reaction);
+        syncFileWatch();
         return reaction != ExternalChangeReaction.confirmSave;
     }
 
@@ -4769,6 +5070,7 @@ class EditBox : EditWidgetBase {
             return false;
         // the message may be stale (another editor of the content handled it, the file is back as it was, the
         // mode was switched off): act only if the file still differs
+        scope (exit) syncFileWatch(); // the new file state is the subscription's baseline
         if (externalChangeMode == ExternalChangeMode.ignore
                 || _content.checkExternalChange() == FileChangeKind.unchanged) {
             hideExternalChangeMessage();
@@ -4801,6 +5103,30 @@ class EditBox : EditWidgetBase {
         if (focused && !_externalChangeCheckTimer && externalChangeMode != ExternalChangeMode.ignore
                 && _content.fileState.path.length && window)
             _externalChangeCheckTimer = setTimer(1);
+        if (focused)
+            syncFileWatch();
+    }
+
+    protected ContentFileWatch _fileWatch; // the content's file, while external changes are checked (#1307)
+
+    /**
+    Subscribes to the content's file with `FileWatchService`, cancels or moves the subscription, or gives it the
+    content's file state as its new baseline (#1307): while `externalChangeMode` is not `ignore` and the content has
+    a file, other programs' changes are found within the service's poll interval, also while the editor doesn't
+    have the focus or is hidden. Called when the editor is drawn or gets the focus, after each check of the file, and
+    when the content is loaded, reloaded or saved; the first subscription needs the editor drawn or focused in its
+    window.
+    */
+    protected void syncFileWatch() {
+        if (_content)
+            _fileWatch.sync(_content, externalChangeMode, window, &onFileWatchChange);
+    }
+
+    /// the subscription's handler: the content's file no longer matches the state the editor knows
+    protected void onFileWatchChange(FileWatchSubscription subscription, const(FileChange)[] changes) {
+        if (subscription !is _fileWatch.subscription)
+            return; // a subscription cancelled after the delivery was posted
+        checkExternalChange(); // reacts as the mode says, then gives the subscription the new baseline
     }
 
 
