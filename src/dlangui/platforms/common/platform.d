@@ -1779,22 +1779,29 @@ class Window : CustomEventTarget {
         }
     }
 
-    /// remove event from queue by unique id if not yet dispatched and dispatch it
+    /// remove event from queue by unique id if not yet dispatched and dispatch it; then redraws the window if the
+    /// handler left a widget that needs a layout or a redraw, as after input events (#1308)
     void handlePostedEvent(uint uniqueId) {
         CustomEvent ev = _eventList.get(uniqueId);
         if (ev) {
             dispatchCustomEvent(ev);
+            update();
         }
     }
 
-    /// handle all events from queue, if any (call from UI thread only)
+    /// handle all events from queue, if any (call from UI thread only); then redraws the window if a handler left
+    /// a widget that needs a layout or a redraw (#1308)
     void handlePostedEvents() {
+        bool dispatched;
         for(;;) {
             CustomEvent e = _eventList.get();
             if (!e)
                 break;
             dispatchCustomEvent(e);
+            dispatched = true;
         }
+        if (dispatched)
+            update();
     }
 
     /// dispatch custom event
@@ -2984,4 +2991,55 @@ unittest {
     auto another = new FwTestPlatform();
     Platform.setInstance(another); // the old platform goes: the service stops
     assert(!FileWatchService.hasInstance && FileWatchService.defaultTarget !is null);
+}
+
+// a posted event whose handler only requests a layout redraws the window, once per batch; one that changes nothing
+// doesn't, so handling posted events can't start a chain of redraws (#1308)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    static class RedrawTestWindow : Window {
+        int invalidates;
+        override void show() {}
+        override @property dstring windowCaption() const { return null; }
+        override @property void windowCaption(dstring caption) {}
+        override @property void windowIcon(DrawBufRef icon) {}
+        override void invalidate() { invalidates++; }
+        override void close() {}
+    }
+    static class RedrawTestWidget : Widget {
+        /// the flags as after a layout and a redraw
+        void markDrawn() {
+            _needLayout = false;
+            _needDraw = false;
+        }
+    }
+    auto _ = useTestTheme();
+    auto window = new RedrawTestWindow();
+    scope (exit) destroy(window);
+    auto widget = new RedrawTestWidget();
+    window.mainWidget = widget;
+    widget.markDrawn();
+    window.invalidates = 0;
+    // handlePostedEvent: Win32, X11 and SDL
+    auto ev = new RunnableEvent(CUSTOM_RUNNABLE, null, () { widget.requestLayout(); });
+    window.postEvent(ev);
+    window.handlePostedEvent(ev.uniqueId);
+    assert(window.invalidates == 1);
+    window.handlePostedEvent(ev.uniqueId); // already handled
+    assert(window.invalidates == 1);
+    widget.markDrawn();
+    ev = new RunnableEvent(CUSTOM_RUNNABLE, null, () {});
+    window.postEvent(ev);
+    window.handlePostedEvent(ev.uniqueId);
+    assert(window.invalidates == 1);
+    // handlePostedEvents: the console backend
+    window.executeInUiThread(() { widget.requestLayout(); });
+    window.executeInUiThread(() { widget.requestLayout(); });
+    window.handlePostedEvents();
+    assert(window.invalidates == 2);
+    widget.markDrawn();
+    window.executeInUiThread(() {});
+    window.handlePostedEvents();
+    window.handlePostedEvents(); // empty queue
+    assert(window.invalidates == 2);
 }
