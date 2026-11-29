@@ -1442,10 +1442,16 @@ class Window : CustomEventTarget {
     Signal!OnWindowActivityHandler windowActivityChanged;
 
     protected void handleWindowActivityChange(bool isWindowActive) {
-        if (isWindowActive)
+        if (isWindowActive) {
             applyFocus();
-        else
+            // watched files are checked now, not at the next poll: e.g. editors without the focus (#1307); not in
+            // manual mode, where the application polls (a synchronous scan of all watched paths)
+            import dlangui.core.filewatch : FileWatchMode, FileWatchService;
+            if (FileWatchService.hasInstance && FileWatchService.instance.mode == FileWatchMode.thread)
+                FileWatchService.instance.checkNow();
+        } else {
             removeFocus();
+        }
         if (windowActivityChanged.assigned)
             windowActivityChanged(this, isWindowActive);
     }
