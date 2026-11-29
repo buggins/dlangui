@@ -216,6 +216,8 @@ There are no GUI or integration tests. Testing tips:
     activates our window) can't send Ctrl+letter (Ctrl+S/F/H/R): use menus; `^{END}` works.
   - Window activation without touching other windows: post `WM_ACTIVATE` with wParam 0, then 1; it runs
     focus-triggered code such as the EditBox external change check.
+  - A window screenshot (`PrintWindow`) paints the window: it can show a change that was never drawn on screen
+    (#1308 was missed this way). Check redraws with a temporary log in the `WM_PAINT` handler.
   - DlangIDE's toolbar Save is disabled while the editor doesn't have the focus; File > Save works.
   - WSL's `/mnt/c` can briefly show a stale state of a file Windows just replaced or deleted: check with
     PowerShell `Test-Path`.
@@ -368,7 +370,8 @@ The declarations live in `platforms/common/platform.d`. The implementations live
 - Popups and tooltips: `showPopup` / `removePopup`, `showTooltip`
 - Dialog helpers: `showMessageBox`, `showInputBox`
 - Timers: `setTimer(widget, ms)` / `cancelTimer`; the target gets `Widget.onTimer(id)`
-- Cross-thread: `postEvent`, `executeInUiThread`
+- Cross-thread: `postEvent`, `executeInUiThread`; after the handlers `update()` redraws the window if they left a
+  widget that needs a layout or a redraw, as after input events and timers (#1308)
 - Mouse cursor: `overrideCursorType`
 - Callbacks: `onCanClose`, `onClose`, `onFilesDropped`; signals `windowStateChanged`, `windowActivityChanged`
 - Sizing: `windowOrContentResizeMode` (shrink widgets / resize window / scroll content)
