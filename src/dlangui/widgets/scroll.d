@@ -145,17 +145,15 @@ class ScrollWidgetBase :  WidgetGroup, OnScrollHandler {
     /// process mouse event; return true if event is processed by widget.
     override bool onMouseEvent(MouseEvent event) {
         if (event.action == MouseAction.Wheel) {
-            // a zero delta (not a whole step) scrolls nothing, it isn't down (#1313)
+            // a line per wheel step, nothing for a zero delta (#1313, #1314)
             if (event.flags == MouseFlag.Shift) {
                 if (_hscrollbar) {
-                    if (event.wheelDelta)
-                        _hscrollbar.sendScrollEvent(event.wheelDelta > 0 ? ScrollAction.LineUp : ScrollAction.LineDown);
+                    _hscrollbar.scrollByWheel(event.wheelDelta);
                     return true;
                 }
             } else if (event.flags == 0) {
                 if (_vscrollbar) {
-                    if (event.wheelDelta)
-                        _vscrollbar.sendScrollEvent(event.wheelDelta > 0 ? ScrollAction.LineUp : ScrollAction.LineDown);
+                    _vscrollbar.scrollByWheel(event.wheelDelta);
                     return true;
                 }
             }
@@ -818,6 +816,13 @@ unittest {
     Point left = wheel(1, MouseFlag.Shift);
     assert(left.y == start.y && left.x < start.x);
     assert(wheel(-1, MouseFlag.Shift) == start);
+    // an event with several steps scrolls a line per step (#1314)
+    Point up2 = wheel(2);
+    assert(up2.x == start.x && start.y - up2.y == 2 * (start.y - up.y));
+    assert(wheel(-2) == start);
+    Point left3 = wheel(3, MouseFlag.Shift);
+    assert(left3.y == start.y && start.x - left3.x == 3 * (start.x - left.x));
+    assert(wheel(-3, MouseFlag.Shift) == start);
 }
 
 // the Auto scrollbar decision compares autoScrollbarContentSize(), which subclasses override (EditBox: room after

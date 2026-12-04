@@ -116,6 +116,15 @@ class AbstractSlider : WidgetGroup {
         return sendScrollEvent(action, _position);
     }
 
+    /// scrolls by a mouse wheel delta: a line up for each step of a positive delta, a line down for each step of a
+    /// negative one, nothing for 0 (#1313); an event may carry several steps, at most MAX_WHEEL_STEPS_PER_EVENT are
+    /// used (#1314)
+    void scrollByWheel(int wheelDelta) {
+        immutable ScrollAction action = wheelDelta > 0 ? ScrollAction.LineUp : ScrollAction.LineDown;
+        foreach (_; 0 .. wheelStepCount(wheelDelta))
+            sendScrollEvent(action);
+    }
+
     bool sendScrollEvent(ScrollAction action, int position) {
         if (!scrollEvent.assigned)
             return false;
@@ -581,11 +590,7 @@ class ScrollBar : AbstractSlider, OnClickHandler {
         if (visibility != Visibility.Visible)
             return false;
         if (event.action == MouseAction.Wheel) {
-            int delta = event.wheelDelta;
-            if (delta > 0)
-                sendScrollEvent(ScrollAction.LineUp, position);
-            else if (delta < 0)
-                sendScrollEvent(ScrollAction.LineDown, position);
+            scrollByWheel(event.wheelDelta);
             return true;
         }
         return true;
@@ -980,11 +985,7 @@ class SliderWidget : AbstractSlider, OnClickHandler {
         if (visibility != Visibility.Visible)
             return false;
         if (event.action == MouseAction.Wheel) {
-            int delta = event.wheelDelta;
-            if (delta > 0)
-                sendScrollEvent(ScrollAction.LineUp, position);
-            else if (delta < 0)
-                sendScrollEvent(ScrollAction.LineDown, position);
+            scrollByWheel(event.wheelDelta);
             return true;
         }
         return super.onMouseEvent(event);
@@ -1029,3 +1030,26 @@ class SliderWidget : AbstractSlider, OnClickHandler {
     }
 }
 
+// a mouse wheel delta: a line up for each step of a positive delta, a line down for each step of a negative one,
+// nothing for 0 (#1313, #1314)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    auto _ = useTestTheme();
+    auto bar = new ScrollBar("bar", Orientation.Vertical);
+    scope(exit) destroy(bar);
+    ScrollAction[] actions;
+    bar.scrollEvent = delegate(AbstractSlider source, ScrollEvent event) {
+        actions ~= event.action;
+        return true;
+    };
+    bar.scrollByWheel(3);
+    assert(actions == [ScrollAction.LineUp, ScrollAction.LineUp, ScrollAction.LineUp]);
+    actions = null;
+    bar.scrollByWheel(-2);
+    assert(actions == [ScrollAction.LineDown, ScrollAction.LineDown]);
+    actions = null;
+    bar.scrollByWheel(0);
+    assert(actions.length == 0);
+    bar.scrollByWheel(-40); // capped
+    assert(actions.length == MAX_WHEEL_STEPS_PER_EVENT);
+}
