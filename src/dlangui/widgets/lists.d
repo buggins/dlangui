@@ -1343,9 +1343,51 @@ class ListWidget : WidgetGroup, OnScrollHandler, OnAdapterChangeHandler {
         itemWidget.parent = oldParent;
     }
 
+    /// index of the item at point (x, y), or -1 (no item there, or not laid out yet)
+    protected int itemIndexAt(int x, int y) {
+        if (itemCount > _itemRects.length)
+            return -1; // layout not yet called
+        Rect rc = _pos;
+        applyMargins(rc);
+        applyPadding(rc);
+        Point scrollOffset;
+        if (_orientation == Orientation.Vertical) {
+            scrollOffset.y = _scrollPosition;
+        } else {
+            scrollOffset.x = _scrollPosition;
+        }
+        for (int i = 0; i < itemCount; i++) {
+            Rect itemrc = _itemRects[i];
+            itemrc.offset(rc.left - scrollOffset.x, rc.top - scrollOffset.y);
+            if (itemrc.isPointInside(Point(x, y)))
+                return i;
+        }
+        return -1;
+    }
+
+    /// selects item index for a mouse press or hover, if it is enabled and not selected yet
+    private void selectItemByMouse(int index) {
+        if (_selectedItemIndex != index && itemEnabled(index)) {
+            int prevSelection = _selectedItemIndex;
+            selectItem(index);
+            setHoverItem(-1);
+            selectionChanged(_selectedItemIndex, prevSelection);
+        }
+    }
+
     /// process mouse event; return true if event is processed by widget.
     override bool onMouseEvent(MouseEvent event) {
         //Log.d("onMouseEvent ", id, " ", event.action, "  (", event.x, ",", event.y, ")");
+        // a right button press focuses the list and selects the item under the pointer before the base class shows
+        // the context menu, so that the menu is for that item (#1315)
+        immutable bool rightPress = event.action == MouseAction.ButtonDown && event.button == MouseButton.Right;
+        int rightPressIndex = -1; // the item for the selection, the context menu and the click
+        if (rightPress) {
+            setFocus();
+            rightPressIndex = itemIndexAt(event.x, event.y);
+            if (rightPressIndex >= 0)
+                selectItemByMouse(rightPressIndex);
+        }
         super.onMouseEvent(event);
         if (event.action == MouseAction.Leave || event.action == MouseAction.Cancel) {
             updateMouseItem(-1, event);
@@ -1356,75 +1398,56 @@ class ListWidget : WidgetGroup, OnScrollHandler, OnAdapterChangeHandler {
         if (event.action == MouseAction.Wheel && _needScrollbar) {
             return _scrollbar.onMouseEvent(event);
         }
-        // support onClick
-        Rect rc = _pos;
-        applyMargins(rc);
-        applyPadding(rc);
-        Point scrollOffset;
-        if (_orientation == Orientation.Vertical) {
-            scrollOffset.y = _scrollPosition;
-        } else {
-            scrollOffset.x = _scrollPosition;
-        }
         if (event.action == MouseAction.Wheel) {
             if (_scrollbar && event.wheelDelta) // a zero delta (not a whole step) isn't down (#1313)
                 _scrollbar.sendScrollEvent(event.wheelDelta > 0 ? ScrollAction.LineUp : ScrollAction.LineDown);
             return true;
         }
-        if (event.action == MouseAction.ButtonDown && (event.flags & (MouseFlag.LButton || MouseFlag.RButton)))
+        if (event.action == MouseAction.ButtonDown && (event.flags & MouseFlag.LButton))
             setFocus();
         if (itemCount > _itemRects.length)
             return true; // layout not yet called
-        for (int i = 0; i < itemCount; i++) {
-            Rect itemrc = _itemRects[i];
-            itemrc.left += rc.left - scrollOffset.x;
-            itemrc.right += rc.left - scrollOffset.x;
-            itemrc.top += rc.top - scrollOffset.y;
-            itemrc.bottom += rc.top - scrollOffset.y;
+        // a right press: the item found before the selection, which may have scrolled the list
+        int i = rightPress ? rightPressIndex : itemIndexAt(event.x, event.y);
+        if (i >= 0) {
             auto point = Point(event.x, event.y);
-            if (itemrc.isPointInside(point)) {
-                if (_adapter && _adapter.wantMouseEvents) {
-                    updateMouseItem(i, event);
-                    auto itemWidget = _adapter.itemWidget(i);
-                    if (itemWidget) {
-                        Widget oldParent = itemWidget.parent;
-                        itemWidget.parent = this;
-                        if (event.action == MouseAction.Move && event.noModifiers && itemWidget.hasTooltip) {
-                            itemWidget.scheduleTooltip(200);
-                        }
-                        foreach (j; 0 .. itemWidget.childCount) {
-                            auto child = itemWidget.child(j);
-                            if (child.isPointInside(point)) {
-                                child.onMouseEvent(event);
-                            }
-                        }
-                        itemWidget.onMouseEvent(event);
-                        itemWidget.parent = oldParent;
+            if (_adapter && _adapter.wantMouseEvents) {
+                updateMouseItem(i, event);
+                auto itemWidget = _adapter.itemWidget(i);
+                if (itemWidget) {
+                    Widget oldParent = itemWidget.parent;
+                    itemWidget.parent = this;
+                    if (event.action == MouseAction.Move && event.noModifiers && itemWidget.hasTooltip) {
+                        itemWidget.scheduleTooltip(200);
                     }
-                }
-                //Log.d("mouse event action=", event.action, " button=", event.button, " flags=", event.flags);
-                if ((event.flags & (MouseFlag.LButton || MouseFlag.RButton)) || _selectOnHover) {
-                    if (_selectedItemIndex != i && itemEnabled(i)) {
-                        int prevSelection = _selectedItemIndex;
-                        selectItem(i);
-                        setHoverItem(-1);
-                        selectionChanged(_selectedItemIndex, prevSelection);
-                    }
-                } else {
-                    if (itemEnabled(i))
-                        setHoverItem(i);
-                }
-                if (event.button == MouseButton.Left || event.button == MouseButton.Right) {
-                    if ((_clickOnButtonDown && event.action == MouseAction.ButtonDown) || (!_clickOnButtonDown && event.action == MouseAction.ButtonUp)) {
-                        if (itemEnabled(i)) {
-                            itemClicked(i);
-                            if (_clickOnButtonDown)
-                                event.doNotTrackButtonDown = true;
+                    foreach (j; 0 .. itemWidget.childCount) {
+                        auto child = itemWidget.child(j);
+                        if (child.isPointInside(point)) {
+                            child.onMouseEvent(event);
                         }
                     }
+                    itemWidget.onMouseEvent(event);
+                    itemWidget.parent = oldParent;
                 }
-                return true;
             }
+            //Log.d("mouse event action=", event.action, " button=", event.button, " flags=", event.flags);
+            // the left button selects also while dragging, the right one only on its press (#1315)
+            if ((event.flags & MouseFlag.LButton) || rightPress || _selectOnHover) {
+                selectItemByMouse(i);
+            } else {
+                if (itemEnabled(i))
+                    setHoverItem(i);
+            }
+            if (event.button == MouseButton.Left || event.button == MouseButton.Right) {
+                if ((_clickOnButtonDown && event.action == MouseAction.ButtonDown) || (!_clickOnButtonDown && event.action == MouseAction.ButtonUp)) {
+                    if (itemEnabled(i)) {
+                        itemClicked(i);
+                        if (_clickOnButtonDown)
+                            event.doNotTrackButtonDown = true;
+                    }
+                }
+            }
+            return true;
         }
         // pointer is inside the list, but not over any item
         updateMouseItem(-1, event);
@@ -1586,6 +1609,69 @@ class StringListWidget : ListWidget {
 
 
 
+}
+
+// a left or a right button press focuses the list and selects the item under the pointer, the right one before the
+// context menu is shown; a move without a button or with the right one held doesn't select (#1315)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    auto _ = useTestTheme();
+    // ScrollBar.measure() loads images, and unittests have no image cache: a scrollbar of a fixed size instead
+    static class TestScrollBar : ScrollBar {
+        this() {
+            super("listscroll", Orientation.Vertical);
+        }
+        override void measure(int parentWidth, int parentHeight) {
+            measuredContent(parentWidth, parentHeight, 16, 100);
+        }
+    }
+    static class TestList : ListWidget {
+        int focusRequests; // setFocus() does nothing without a window
+        this() {
+            super("list");
+            removeChild(_scrollbar);
+            destroy(_scrollbar);
+            _scrollbar = new TestScrollBar();
+            _scrollbar.visibility = Visibility.Gone;
+            _scrollbar.scrollEvent = &onScrollEvent;
+            addChild(_scrollbar);
+        }
+        override Widget setFocus(FocusReason reason = FocusReason.Unspecified) {
+            focusRequests++;
+            return this;
+        }
+        int selectedForMenu = -2; // the selection when the base class checks for a context menu
+        override bool canShowPopupMenu(int x, int y) {
+            selectedForMenu = selectedItemIndex;
+            return false;
+        }
+    }
+    auto list = new TestList();
+    scope(exit) destroy(list);
+    auto adapter = new WidgetListAdapter();
+    foreach (i; 0 .. 3)
+        adapter.add(new Widget().minHeight(20).minWidth(100));
+    list.ownAdapter = adapter;
+    list.measure(200, 200);
+    list.layout(Rect(0, 0, 200, 200));
+    bool press(MouseButton button, ushort flags, int y) {
+        auto event = new MouseEvent(MouseAction.ButtonDown, button, flags, 10, cast(short)y);
+        scope(exit) destroy(event);
+        return list.onMouseEvent(event);
+    }
+    // the base Widget.onMouseEvent() also focuses on a left button press
+    assert(list.selectedItemIndex == -1);
+    assert(press(MouseButton.Right, MouseFlag.RButton, 30));
+    assert(list.selectedItemIndex == 1 && list.focusRequests == 1 && list.selectedForMenu == 1);
+    assert(press(MouseButton.Left, MouseFlag.LButton, 50));
+    assert(list.selectedItemIndex == 2 && list.focusRequests > 1);
+    immutable int focusRequests = list.focusRequests;
+    foreach (flags; [0, MouseFlag.RButton]) {
+        auto move = new MouseEvent(MouseAction.Move, MouseButton.None, cast(ushort)flags, 10, 10);
+        scope(exit) destroy(move);
+        list.onMouseEvent(move);
+        assert(list.selectedItemIndex == 2 && list.focusRequests == focusRequests);
+    }
 }
 
 //import dlangui.widgets.metadata;
