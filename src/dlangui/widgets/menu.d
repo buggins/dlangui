@@ -170,19 +170,28 @@ class MenuItem {
     /// find subitem by hotkey character, returns subitem index, -1 if not found; disabled items and separators are
     /// skipped (#1255)
     int findSubitemByHotkey(dchar ch) {
+        int[] found = findSubitemsByHotkey(ch);
+        return found.length ? found[0] : -1;
+    }
+
+    /// the indexes of all subitems with hotkey character ch, in order; disabled items and separators are skipped
+    /// (#1255, #1257)
+    int[] findSubitemsByHotkey(dchar ch) {
         static import std.uni;
         if (!ch)
-            return -1;
+            return null;
         ch = std.uni.toUpper(ch);
+        int[] res;
         for (int i = 0; i < _subitems.length; i++) {
             if (_subitems[i].enabled && _subitems[i].getHotkey() == ch)
-                return i;
+                res ~= i;
         }
-        return -1;
+        return res;
     }
 
     /// find subitem by hotkey character in this item and its submenus, null if not found; disabled items, the
-    /// submenus of disabled items and separators are skipped (#1255)
+    /// submenus of disabled items and separators are skipped (#1255). Menus don't use it: as in other toolkits,
+    /// Alt+letter opens a top-level item, and a letter in an open menu picks an item of that menu only (#1257)
     MenuItem findSubitemByHotkeyRecursive(dchar ch) {
         static import std.uni;
         if (!ch)
@@ -223,6 +232,14 @@ class MenuItem {
         assert(root.findSubitemByHotkey('f') == -1);
         assert(root.findSubitemByHotkeyRecursive('a') is null);
         assert(root.findSubitemByHotkeyRecursive('o') is null);
+        // all items with a hotkey (#1257)
+        file.enabled = true;
+        file.add(new Action(4, "S&ave all"d));
+        assert(file.findSubitemsByHotkey('a') == [2, 3]);
+        assert(file.findSubitemsByHotkey('o') == [0]);
+        assert(file.findSubitemsByHotkey('x') is null);
+        file._subitems[2].enabled = false;
+        assert(file.findSubitemsByHotkey('a') == [3]);
     }
 
     /// Add separator item
@@ -545,6 +562,35 @@ class SeparatorMenuItemWidget : MenuItemWidget {
     }
 }
 
+/**
+    The hotkey characters of an Alt+key event for menus (#1245, #1257): false unless Alt alone is held (no Ctrl,
+    Shift or AltGr). A KeyDown of a letter key gives its Latin letter, and the character the key types in the
+    keyboard layout if the backend passes a letter outside ASCII with it (e.g. 'ф' for KEY_A with a Russian layout on
+    Win32); a Text event gives its character.
+ */
+private bool altHotkeyChars(KeyEvent event, out dchar layoutHotkey, out dchar hotkey) {
+    static import std.uni;
+    bool altPressed = !!(event.flags & KeyFlag.Alt);
+    bool noOtherModifiers = !(event.flags & (KeyFlag.Shift | KeyFlag.Control));
+    bool noAltGrKey = !((event.flags & KeyFlag.RAlt) == KeyFlag.RAlt);
+    if (!altPressed || !noOtherModifiers || !noAltGrKey)
+        return false;
+    if (event.action == KeyAction.KeyDown && event.keyCode >= KeyCode.KEY_A && event.keyCode <= KeyCode.KEY_Z) {
+        hotkey = cast(dchar)((event.keyCode - KeyCode.KEY_A) + 'a');
+        // only a letter outside ASCII: other backends may put other things into KeyDown text
+        if (event.text.length && event.text[0] >= 0x80 && std.uni.isAlpha(event.text[0]))
+            layoutHotkey = event.text[0];
+    } else if (event.action == KeyAction.Text && event.text.length) {
+        hotkey = event.text[0];
+    }
+    return hotkey != 0;
+}
+
+/// true if Ctrl, Alt or the Menu/Win key is held: a letter typed with Shift only is still a menu item's letter (#1257)
+private bool hasCommandModifier(uint flags) pure nothrow @safe @nogc {
+    return (flags & (KeyFlag.Control | KeyFlag.Alt | KeyFlag.Menu)) != 0;
+}
+
 /// base class for menus
 class MenuWidgetBase : ListWidget {
     protected MenuWidgetBase _parentMenu;
@@ -693,14 +739,8 @@ class MenuWidgetBase : ListWidget {
 
     protected void openSubmenu(int index, MenuItemWidget itemWidget) {
         debug(DebugMenus) Log.d("menu", id, " open submenu ", index);
-        if (_openedPopup !is null) {
-            if (_openedPopupIndex == index) {
-                return;
-            } else {
-                _openedPopup.close();
-                _openedPopup = null;
-            }
-        }
+        if (_openedPopup !is null && _openedPopupIndex == index)
+            return;
 
         if (isRecentlyClosedItem(itemWidget.item)) {
             // don't reopen main menu item on duplicate click on the same menu item - deactivate instead
@@ -708,6 +748,20 @@ class MenuWidgetBase : ListWidget {
             deactivate();
             _ignoreItemSelection = itemWidget.item;
             return;
+        }
+
+        // the app may refuse the submenu, or fill a dynamic one now (#1257): asked before the open submenu is closed,
+        // which stays open then; if none is open (selectionChanged() closed it), the keys come back to this menu
+        MenuItem submenu = itemWidget.item;
+        if (submenu.openingSubmenu.assigned && !submenu.openingSubmenu(submenu)) {
+            if (_openedPopup is null && window !is null && !focused)
+                setFocus();
+            return;
+        }
+
+        if (_openedPopup !is null) {
+            _openedPopup.close();
+            _openedPopup = null;
         }
 
         PopupMenu popupMenu = new PopupMenu(itemWidget.item, this);
@@ -885,6 +939,59 @@ class MenuWidgetBase : ListWidget {
         return _selectedItemIndex >= 0 ? cast(MenuItemWidget)_adapter.itemWidget(_selectedItemIndex) : null;
     }
 
+    /**
+        A hotkey character typed in this menu (#1257): an item it belongs to alone is selected and clicked (an item
+        runs; a submenu opens and gets the keys, with its first item selected); several items with the same hotkey
+        are selected in turn, the next one after index `after`, and none is clicked. False if no enabled item has it.
+     */
+    protected bool handleHotkey(dchar ch, int after) {
+        int[] found = _item.findSubitemsByHotkey(ch);
+        if (!found.length)
+            return false;
+        if (found.length == 1) {
+            int index = found[0];
+            MenuItem item = _item.subitem(index);
+            if (_selectedItemIndex != index)
+                selectItem(index);
+            if (!item.isSubmenu) {
+                // runs the item: the menus may be closed and destroyed then, this one too, so nothing more here
+                itemClicked(index);
+                return true;
+            }
+            // a submenu opens; if it is open already, it gets the keys (a click would close it)
+            if (_openedPopup is null || _openedPopupIndex != index)
+                itemClicked(index);
+            focusOpenedSubmenu();
+            return true;
+        }
+        int next = found[0];
+        foreach (i; found) {
+            if (i > after) {
+                next = i;
+                break;
+            }
+        }
+        PopupWidget popupBefore = _openedPopup;
+        int prevSelection = _selectedItemIndex;
+        if (!selectItem(next))
+            return false; // its widget isn't enabled
+        selectionChanged(_selectedItemIndex, prevSelection);
+        // the main menu opens the next item's submenu at once when one was open: it gets the keys
+        if (_openedPopup !is null && _openedPopup !is popupBefore)
+            focusOpenedSubmenu();
+        return true;
+    }
+
+    /// after a key opened a submenu: its letters and arrow keys work at once, as in other toolkits; the focus goes to
+    /// it, and its first enabled item is selected (#1257)
+    protected void focusOpenedSubmenu() {
+        if (_openedMenu is null || window is null)
+            return;
+        _openedMenu.setFocus();
+        if (_openedMenu.selectedItemIndex < 0)
+            _openedMenu.selectItem(0, 1);
+    }
+
     /// override to handle mouse up on item
     override protected void itemClicked(int index) {
         MenuItemWidget itemWidget = index >= 0 ? cast(MenuItemWidget)_adapter.itemWidget(index) : null;
@@ -992,14 +1099,17 @@ class MenuWidgetBase : ListWidget {
                 if (event.keyCode == KeyCode.LEFT || event.keyCode == KeyCode.RIGHT) {
                     return true;
                 }
-            } else if (event.action == KeyAction.Text && event.flags == 0) {
-                dchar ch = event.text[0];
-                int index = _item.findSubitemByHotkey(ch);
-                if (index >= 0) {
-                    itemClicked(index);
-                    return true;
-                }
             }
+            // an item's hotkey letter, with or without Alt (#1257); with Alt the key down (the backend may not pass
+            // the character of an Alt+key to the focused widget, Win32: WM_SYSCHAR); a letter no item has goes on
+            // to the main menu (Alt+letter of another top-level item)
+            if (event.action == KeyAction.Text && event.text.length && !hasCommandModifier(event.flags)
+                    && handleHotkey(event.text[0], _selectedItemIndex))
+                return true;
+            dchar layoutHotkey, hotkey;
+            if (altHotkeyChars(event, layoutHotkey, hotkey)
+                    && (handleHotkey(layoutHotkey, _selectedItemIndex) || handleHotkey(hotkey, _selectedItemIndex)))
+                return true;
         }
         if (_selectedItemIndex >= 0 && event.action == KeyAction.KeyDown && /*event.flags == 0 &&*/ (event.keyCode == KeyCode.RETURN || event.keyCode == KeyCode.SPACE)) {
             itemClicked(_selectedItemIndex);
@@ -1170,53 +1280,31 @@ class MainMenu : MenuWidgetBase {
         // handle MainMenu activation / deactivation (Alt, Esc...)
         bool toggleMenu = false;
         bool isAlt = event.keyCode == KeyCode.ALT || event.keyCode == KeyCode.LALT || event.keyCode == KeyCode.RALT;
-        bool altPressed = !!(event.flags & KeyFlag.Alt);
         bool noOtherModifiers = !(event.flags & (KeyFlag.Shift | KeyFlag.Control));
-        bool noAltGrKey = !((event.flags & KeyFlag.RAlt) == KeyFlag.RAlt);
 
         if (event.action == KeyAction.KeyDown && event.keyCode == KeyCode.ESCAPE && event.flags == 0 && activated) {
             deactivate();
             return true;
         }
-        dchar hotkey = 0;
         // the character the key types in the keyboard layout, if the backend gives it with the KeyDown (e.g. 'ф' for
-        // KEY_A with a Russian layout on Win32): tried before the key code's Latin letter (#1245)
-        dchar layoutHotkey = 0;
-        if (event.action == KeyAction.KeyDown && event.keyCode >= KeyCode.KEY_A && event.keyCode <= KeyCode.KEY_Z && altPressed && noOtherModifiers && noAltGrKey) {
-//            Log.d("Alt + a..z");
-            hotkey = cast(dchar)((event.keyCode - KeyCode.KEY_A) + 'a');
-            // only a letter outside ASCII: other backends may put other things into KeyDown text
-            static import std.uni;
-            if (event.text.length && event.text[0] >= 0x80 && std.uni.isAlpha(event.text[0]))
-                layoutHotkey = event.text[0];
-        }
-        if (event.action == KeyAction.Text && altPressed && noOtherModifiers && noAltGrKey) {
-            hotkey = event.text[0];
-        }
+        // KEY_A with a Russian layout on Win32), is tried before the key code's Latin letter (#1245)
+        dchar layoutHotkey, hotkey;
         bool runTopLevelHotkey(dchar ch) {
-            int index = ch ? _item.findSubitemByHotkey(ch) : -1;
-            if (index < 0)
+            if (!_item.findSubitemsByHotkey(ch).length)
                 return false;
+            bool wasActive = activated;
             activate();
-            itemClicked(index);
-            return true;
+            // just activated: the selection activate() made isn't the user's
+            return handleHotkey(ch, wasActive ? _selectedItemIndex : -1);
         }
-        bool runSubmenuHotkey(dchar ch) {
-            MenuItem item = ch ? _item.findSubitemByHotkeyRecursive(ch) : null;
-            if (!item)
-                return false;
-            Log.d("found menu item recursive");
-            onMenuItem(item);
-            return true;
-        }
-        if (hotkey) {
+        if (altHotkeyChars(event, layoutHotkey, hotkey)) {
             // the items' enabled states, as when the menu opens: a hotkey doesn't run a disabled item (#1255); while
             // the menu is focused they were updated when it opened, for the widget that had the focus
             if (!focused)
                 _item.updateActionState(this);
-            // a top-level item first, then a submenu item; the layout character before the Latin letter at each level
-            return runTopLevelHotkey(layoutHotkey) || runTopLevelHotkey(hotkey)
-                || runSubmenuHotkey(layoutHotkey) || runSubmenuHotkey(hotkey);
+            // top-level items only: items of submenus are picked by their letters once their menu is open, as in
+            // other toolkits (#1257)
+            return runTopLevelHotkey(layoutHotkey) || runTopLevelHotkey(hotkey);
         }
 
         // toggle menu by single Alt press - for Windows only!
@@ -1237,6 +1325,10 @@ class MainMenu : MenuWidgetBase {
         }
         if (!focused)
             return false;
+        // the menu bar active (Windows: Alt pressed and released): a top-level item's letter without Alt (#1257)
+        if (event.action == KeyAction.Text && event.text.length && !hasCommandModifier(event.flags)
+                && handleHotkey(event.text[0], _selectedItemIndex))
+            return true;
         if (_selectedItemIndex >= 0 && event.action == KeyAction.KeyDown && ((event.keyCode == KeyCode.DOWN) || (event.keyCode == KeyCode.SPACE) || (event.keyCode == KeyCode.RETURN))) {
             itemClicked(_selectedItemIndex);
             return true;
@@ -1316,4 +1408,102 @@ unittest {
     menu._ignoreItemSelection = file;
     menu.selectionChanged(1, -1);
     assert(menu._ignoreItemSelection is null && !menu._selectionChangingInProgress);
+}
+
+// menu hotkeys as in other toolkits (#1257): Alt+letter opens a top-level item only; in an open menu its letter, with
+// or without Alt, picks an item of that menu: a unique one is clicked, several with the same letter are selected in
+// turn; opening a submenu asks its openingSubmenu
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    auto _ = useTestTheme();
+    // the main menu: Alt+A for "Save &As" in File isn't run from the menu bar
+    {
+        MenuItem items = new MenuItem(null);
+        MenuItem file = new MenuItem(new Action(1, "&File"d));
+        file.add(new Action(2, "&Open"d));
+        file.add(new Action(3, "Save &As"d));
+        items.add(file);
+        auto menu = new MainMenu(items);
+        scope(exit) destroy(menu);
+        MenuItem[] run;
+        menu.menuItemClick = delegate(MenuItem item) {
+            run ~= item;
+            return true;
+        };
+        auto altA = new KeyEvent(KeyAction.Text, 0, KeyFlag.Alt, "a"d);
+        scope(exit) destroy(altA);
+        assert(!menu.onKeyEvent(altA));
+        assert(run.length == 0);
+        // opening a submenu asks its openingSubmenu, which may refuse it (no window needed then)
+        int asked;
+        file.openingSubmenu = delegate(MenuItem item) {
+            asked++;
+            return false;
+        };
+        menu.openSubmenu(0, cast(MenuItemWidget)menu.itemWidget(0));
+        assert(asked == 1 && menu._openedPopup is null);
+    }
+    // an open popup menu
+    static class TestPopup : PopupMenu {
+        int[] clicked;
+        this(MenuItem item) {
+            super(item);
+        }
+        override protected void itemClicked(int index) {
+            clicked ~= index;
+        }
+        override @property bool focused() const {
+            return true; // keys reach a focused popup only
+        }
+    }
+    MenuItem file = new MenuItem(new Action(1, "&File"d));
+    file.add(new Action(2, "&Open"d));
+    file.add(new Action(3, "S&ave"d));
+    file.add(new Action(4, "S&ave all"d));
+    file.add(new Action(5, "E&xit"d));
+    auto popup = new TestPopup(file);
+    scope(exit) destroy(popup);
+    bool key(KeyAction action, uint keyCode, uint flags, dstring text) {
+        auto event = new KeyEvent(action, keyCode, flags, text);
+        scope(exit) destroy(event);
+        return popup.onKeyEvent(event);
+    }
+    // a unique letter selects and clicks its item: plain, as Alt+letter text (X11), as Alt+key down (Win32, SDL)
+    assert(key(KeyAction.Text, 0, 0, "o"d) && popup.clicked == [0] && popup.selectedItemIndex == 0);
+    assert(key(KeyAction.Text, 0, KeyFlag.Alt, "x"d) && popup.clicked == [0, 3] && popup.selectedItemIndex == 3);
+    assert(key(KeyAction.KeyDown, KeyCode.KEY_O, KeyFlag.Alt, null) && popup.clicked == [0, 3, 0]);
+    // a capital letter typed with Shift, too
+    assert(key(KeyAction.Text, 0, KeyFlag.Shift, "O"d) && popup.clicked == [0, 3, 0, 0]);
+    // a letter no item has goes on (to the main menu)
+    assert(!key(KeyAction.Text, 0, KeyFlag.Alt, "z"d) && !key(KeyAction.KeyDown, KeyCode.KEY_Z, KeyFlag.Alt, null));
+    // a shared letter selects the items in turn, clicking none
+    popup.clicked = null;
+    assert(key(KeyAction.Text, 0, 0, "a"d) && popup.selectedItemIndex == 1);
+    assert(key(KeyAction.Text, 0, 0, "a"d) && popup.selectedItemIndex == 2);
+    assert(key(KeyAction.Text, 0, 0, "a"d) && popup.selectedItemIndex == 1);
+    assert(popup.clicked.length == 0);
+    // the active menu bar (Alt pressed and released on Windows): a top-level item's letter without Alt
+    static class TestMainMenu : MainMenu {
+        int[] clicked;
+        bool hasFocus;
+        this(MenuItem item) {
+            super(item);
+        }
+        override protected void itemClicked(int index) {
+            clicked ~= index;
+        }
+        override @property bool focused() const {
+            return hasFocus;
+        }
+    }
+    MenuItem bar = new MenuItem(null);
+    bar.add(new Action(10, "&File"d));
+    bar.add(new Action(11, "&Edit"d));
+    auto mainMenu = new TestMainMenu(bar);
+    scope(exit) destroy(mainMenu);
+    auto letterE = new KeyEvent(KeyAction.Text, 0, 0, "e"d);
+    scope(exit) destroy(letterE);
+    assert(!mainMenu.onKeyEvent(letterE) && mainMenu.clicked.length == 0); // not active: typed text elsewhere
+    mainMenu.hasFocus = true;
+    assert(mainMenu.onKeyEvent(letterE) && mainMenu.clicked == [1] && mainMenu.selectedItemIndex == 1);
 }
