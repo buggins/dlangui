@@ -34,8 +34,9 @@ DlangUI is a cross-platform GUI library for the D programming language.
   pending changes before committing. If it reports findings that should be fixed, list them for the user (with your verdict: confirmed or
   not, fix now or separate issue) and ask which ones to apply before committing. Findings left for later get their
   own issues.
-- PRs are created as drafts. Changes made with an AI agent say so: commit messages end with a `Co-Authored-By:`
-  line for the agent, PR bodies with a "Generated with" line.
+- PRs are created ready for review (as a draft only when the maintainer asks for one) and assigned to the maintainer
+  (`gh pr create --assignee buggins`). Changes made with an AI agent say so: commit messages end with a
+  `Co-Authored-By:` line for the agent, PR bodies with a "Generated with" line.
 - CI (`.github/workflows/pipeline.yml`) runs on pushes and PRs to `master`. 9 build jobs, a `dip1000` job and a `dscanner` job. Build jobs:
   - {ubuntu, windows} × {dmd-latest, ldc-latest}
   - ubuntu dmd-2.100.2, ubuntu-24.04 ldc-1.30.0, windows dmd-2.100.2 (minimum frontend)
