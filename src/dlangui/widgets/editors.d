@@ -1155,7 +1155,7 @@ class EditWidgetBase : ScrollWidgetBase, EditableContentListener, MenuItemAction
             return;
         if (!smartIndents && !smartIndentsAfterPaste)
             return;
-        _content.syntaxSupport.applySmartIndent(operation, this);
+        _content.applySmartIndent(operation, this);
     }
 
     override void onContentChange(EditableContent content, EditOperation operation, ref TextRange rangeBefore, ref TextRange rangeAfter, Object source) {

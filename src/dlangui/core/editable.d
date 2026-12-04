@@ -993,10 +993,12 @@ class EditableContent {
     /// measures line non-space start and end positions
     TextLineMeasure measureLine(int lineIndex) {
         TextLineMeasure res;
+        if (lineIndex < 0 || lineIndex >= _lines.length) {
+            res.firstNonSpaceX = res.lastNonSpaceX = -1; // not an empty line, whose firstNonSpaceX is 0
+            return res;
+        }
         dstring s = _lines[lineIndex];
         res.len = cast(int)s.length;
-        if (lineIndex < 0 || lineIndex >= _lines.length)
-            return res;
         int x = 0;
         for (int i = 0; i < s.length; i++) {
             dchar ch = s[i];
@@ -1467,6 +1469,19 @@ class EditableContent {
     @property bool hasRedo() {
         return _undoBuffer.hasRedo;
     }
+
+    /// the operation `undo()` or `redo()` is notifying the listeners of (the one undone or redone), else null
+    private EditOperation _undoRedoOp;
+
+    /// Lets the syntax support indent after an edit operation (Enter, a closing brace), if it supports smart indents.
+    /// Not for undo and redo: they pass the operation undone or redone, whose ranges don't match the text then
+    /// (#1330, buggins/dlangide#195: a range violation after undoing an Enter at the end of the text).
+    void applySmartIndent(EditOperation op, Object source) {
+        if ((op !is null && op is _undoRedoOp) || !supportsSmartIndents)
+            return;
+        _syntaxSupport.applySmartIndent(op, source);
+    }
+
     /// undoes last change
     bool undo(Object source) {
         if (!hasUndo)
@@ -1480,6 +1495,9 @@ class EditableContent {
         TextRange rangeAfter = op.range;
         //Log.d("Undoing op rangeBefore=", rangeBefore, " contentBefore=`", op.content, "` rangeAfter=", rangeAfter, " contentAfter=`", newcontent, "`");
         replaceRange(rangeBefore, rangeAfter, newcontent, newmarks);
+        auto outerUndoRedoOp = _undoRedoOp; // a listener may undo or redo
+        _undoRedoOp = op;
+        scope(exit) _undoRedoOp = outerUndoRedoOp;
         handleContentChange(op, rangeBefore, rangeAfter, source ? source : this);
         return true;
     }
@@ -1496,6 +1514,9 @@ class EditableContent {
         TextRange rangeAfter = op.newRange;
         //Log.d("Redoing op rangeBefore=", rangeBefore, " contentBefore=`", op.oldContent, "` rangeAfter=", rangeAfter, " contentAfter=`", newcontent, "`");
         replaceRange(rangeBefore, rangeAfter, newcontent);
+        auto outerUndoRedoOp = _undoRedoOp; // a listener may undo or redo
+        _undoRedoOp = op;
+        scope(exit) _undoRedoOp = outerUndoRedoOp;
         handleContentChange(op, rangeBefore, rangeAfter, source ? source : this);
         return true;
     }
@@ -3222,4 +3243,17 @@ unittest {
     auto other = new EditableContent(true);
     other.text = "no file";
     assert(!other.reload() && other.text == "no file"d);
+}
+
+/// measureLine() of a line that doesn't exist is an empty measure, not a range violation (#1330, buggins/dlangide#195)
+unittest {
+    auto content = new EditableContent(true);
+    content.text = "  ab"d;
+    auto m = content.measureLine(0);
+    assert(m.len == 4 && m.firstNonSpace == 2 && m.lastNonSpace == 3);
+    foreach (line; [-1, 1, 5]) {
+        m = content.measureLine(line);
+        assert(m.len == 0 && m.firstNonSpace == -1 && m.lastNonSpace == -1);
+        assert(m.firstNonSpaceX == -1 && m.lastNonSpaceX == -1);
+    }
 }
