@@ -3042,10 +3042,11 @@ class SpinCtrl : HorizontalLayout {
 
             override bool onMouseEvent(MouseEvent event) {
                 if(enabled && event.action == MouseAction.Wheel){
-                    if((event.wheelDelta == 1) && (value < max))
-                        value = value + event.wheelDelta;
-                    if((event.wheelDelta == -1) && (value > min))
-                        value = value + event.wheelDelta;
+                    // one step in the direction of the wheel: Win32 may report several steps in one event (#1313)
+                    if (event.wheelDelta > 0 && value < max)
+                        value = value + 1;
+                    if (event.wheelDelta < 0 && value > min)
+                        value = value - 1;
                     return true;
                 }
                 return super.onMouseEvent(event);
