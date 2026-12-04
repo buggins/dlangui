@@ -1208,9 +1208,11 @@ class Win32Window : Window {
     HICON _iconSmall; // ICON_SMALL
     // the sizes of _iconSmall and _icon
     private int _iconSmallSize, _iconBigSize;
-    // the source of the window icon, to create the icons again for another DPI (#1185): a resource id or an image
-    private string _iconResourceId;
+    // the image set with windowIcon, to create the icons again for another DPI (#1185); an icon set from a resource
+    // is created again from Window._iconResourceId
     private DrawBufRef _iconImage;
+    // the DPI whose icon sizes setWindowIconFromResource() uses while updateIconsForDpi() runs; else 0: the window's
+    private uint _iconDpi;
 
     uint _cursorType;
 
@@ -1318,9 +1320,12 @@ class Win32Window : Window {
         iconSizesForDpi(dpi, smallSize, bigSize);
         if (smallSize == _iconSmallSize && bigSize == _iconBigSize)
             return;
-        if (_iconResourceId.length)
-            setIconsFromResource(_iconResourceId, smallSize, bigSize);
-        else if (!_iconImage.isNull)
+        if (_iconResourceId.length) {
+            _iconDpi = dpi;
+            scope (exit)
+                _iconDpi = 0;
+            reapplyIconResource();
+        } else if (!_iconImage.isNull)
             setIcons(cast(ColorDrawBuf)_iconImage.get, cast(ColorDrawBuf)_iconImage.get, smallSize, bigSize);
     }
 
@@ -1391,42 +1396,26 @@ class Win32Window : Window {
         setIcons(icon, icon, smallSize, bigSize);
     }
 
-    /// sets window icon from a resource: an SVG resource is rendered at the icon sizes for the window's DPI (#835)
-    @property override void windowIconId(string resourceId) {
+    /// sets the icons from a resource (windowIconId; again on a theme change, #1259, #1268): an SVG resource is
+    /// rendered at the icon sizes for the window's DPI (#835); false if it isn't found or the icons aren't created
+    override protected bool setWindowIconFromResource(string resourceId) {
         int smallSize, bigSize;
-        windowIconSizes(smallSize, bigSize);
-        if (!setIconsFromResource(resourceId, smallSize, bigSize))
-            return; // the previous icon and its source stay
-        _iconImage.clear();
-        _iconResourceId = resourceId;
-    }
-
-    /// a theme change: the icons are created again from their resource, which may be another image in the new theme
-    /// (an icon id mapped to a _dark variant) or an SVG whose currentColor is the theme's text color (#1259)
-    override void dispatchThemeChanged() {
-        super.dispatchThemeChanged();
-        if (_iconResourceId.length && _iconSmallSize > 0 && _iconBigSize > 0)
-            setIconsFromResource(_iconResourceId, _iconSmallSize, _iconBigSize);
-    }
-
-    /// sets the icons from a resource rendered at the sizes; false if it isn't found or the icons aren't created.
-    /// The theme may map the id to another image (<drawable id=... value=.../>, e.g. a _dark variant) (#1259)
-    private bool setIconsFromResource(string resourceId, int smallSize, int bigSize) {
-        import dlangui.widgets.styles : overrideCustomDrawableId;
-        string themedId = overrideCustomDrawableId(resourceId);
-        ColorDrawBuf small = windowIconImage(themedId, smallSize);
-        ColorDrawBuf big = windowIconImage(themedId, bigSize);
+        if (_iconDpi)
+            iconSizesForDpi(_iconDpi, smallSize, bigSize);
+        else
+            windowIconSizes(smallSize, bigSize);
+        ColorDrawBuf small = windowIconImage(resourceId, smallSize);
+        ColorDrawBuf big = windowIconImage(resourceId, bigSize);
         scope(exit) {
             if (small)
                 destroy(small);
             if (big)
                 destroy(big);
         }
-        if (!small || !big) {
-            Log.e("Window icon resource not found: ", resourceId);
+        if (!small || !big || !setIcons(small, big, smallSize, bigSize))
             return false;
-        }
-        return setIcons(small, big, smallSize, bigSize);
+        _iconImage.clear();
+        return true;
     }
 
     private void paintUsingGDI() {

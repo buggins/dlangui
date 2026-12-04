@@ -629,11 +629,62 @@ class Window : CustomEventTarget {
     /**
         Sets window icon from resource id (e.g. "dlangui-logo1"): the backend makes the icon in the sizes the desktop
         uses (title bar, taskbar, window switcher); an SVG resource is rendered at each size, so it stays sharp (#835).
-        The default implementation sets the image of the resource with windowIcon.
+        The current theme may map the id to another image (`<drawable id=... value=.../>`, e.g. a _dark variant);
+        the id itself is used if that image doesn't exist. The icon is created again on a theme change (#1268). If
+        the resource isn't found, the previous icon stays.
      */
     @property void windowIconId(string resourceId) {
         static if (BACKEND_GUI)
-            windowIcon = drawableCache.getImage(resourceId);
+            applyIconResource(resourceId);
+    }
+
+    /// resource id of the window icon set with windowIconId, or null; a backend's windowIcon (an image set
+    /// directly) clears it, so a theme change doesn't replace that image (#1268)
+    protected string _iconResourceId;
+
+    /**
+        Sets the window icon from resource id, already mapped by the theme (#1268); returns false if the resource
+        isn't found or the icon can't be made from it, and then leaves the icon as it is (windowIconId logs it).
+        Backends override it to make the icon in their sizes. The default implementation sets the image of the
+        resource with windowIcon.
+     */
+    protected bool setWindowIconFromResource(string resourceId) {
+        static if (BACKEND_GUI) {
+            DrawBufRef img = drawableCache.getImage(resourceId);
+            if (img.isNull)
+                return false;
+            windowIcon = img;
+            return true;
+        } else {
+            return false;
+        }
+    }
+
+    /// creates the icon set with windowIconId again from its resource (a theme change, a DPI change); false if no
+    /// icon was set with windowIconId or its resource isn't found
+    protected final bool reapplyIconResource() {
+        return _iconResourceId.length && applyIconResource(_iconResourceId);
+    }
+
+    /// sets the icon from the theme's mapping of resourceId, or from resourceId if the mapped image doesn't exist,
+    /// and remembers resourceId; false if neither is found or the backend can't make the icon from it (#1268)
+    private bool applyIconResource(string resourceId) {
+        import dlangui.widgets.styles : overrideCustomDrawableId;
+        string themedId = overrideCustomDrawableId(resourceId);
+        bool done = setWindowIconFromResource(themedId);
+        if (!done && themedId != resourceId)
+            done = setWindowIconFromResource(resourceId); // the theme maps it to an image that doesn't exist
+        if (!done) {
+            // not found, or the backend failed to make the icon (it logs that)
+            if (themedId == resourceId)
+                Log.e("Window icon not set from resource: ", resourceId);
+            else
+                Log.e("Window icon not set from resource: ", resourceId, " (mapped by the theme to ", themedId, ")");
+            return false;
+        }
+        // after the backend's call, whose windowIcon (used by the default implementation) clears it
+        _iconResourceId = resourceId;
+        return true;
     }
     /// request window redraw
     abstract void invalidate();
@@ -1748,6 +1799,8 @@ class Window : CustomEventTarget {
         }
         if (_tooltip.popup)
             _tooltip.popup.onThemeChanged();
+        // the theme may map the icon to another image, an SVG icon's currentColor is the theme's text color (#1268)
+        reapplyIconResource();
         updateBackgroundColor();
         invalidate();
     }
@@ -3042,4 +3095,65 @@ unittest {
     window.handlePostedEvents();
     window.handlePostedEvents(); // empty queue
     assert(window.invalidates == 2);
+}
+
+static if (BACKEND_GUI) unittest {
+    // windowIconId: the theme's mapping, the fallback to the id when the mapped image doesn't exist, the icon created
+    // again on a theme change, an image set with windowIcon kept (#1268)
+    import dlangui.widgets.styles : useTestTheme;
+    static class IconTestWindow : Window {
+        bool[string] resources; // the resource ids that exist
+        string[] calls; // the ids setWindowIconFromResource() was called with
+        string icon; // the id of the icon the window shows
+        override protected bool setWindowIconFromResource(string resourceId) {
+            calls ~= resourceId;
+            if (resourceId !in resources)
+                return false;
+            icon = resourceId;
+            return true;
+        }
+        override @property void windowIcon(DrawBufRef buf) {
+            _iconResourceId = null;
+            icon = "image";
+        }
+        override void show() {}
+        override @property dstring windowCaption() const { return null; }
+        override @property void windowCaption(dstring caption) {}
+        override void invalidate() {}
+        override void close() {}
+    }
+    // a drawable mapping is added to the theme below: only to a theme created for this test, it is removed at the end
+    if (currentTheme !is null)
+        return;
+    auto _ = useTestTheme();
+    auto window = new IconTestWindow();
+    scope (exit) destroy(window);
+    window.resources = ["app-icon": true, "app-icon_dark": true];
+    window.windowIconId = "app-icon";
+    assert(window.calls == ["app-icon"] && window.icon == "app-icon");
+    // a theme that maps the id to another image
+    currentTheme.setCustomDrawable("app-icon", "app-icon_dark");
+    window.calls = null;
+    window.dispatchThemeChanged();
+    assert(window.calls == ["app-icon_dark"] && window.icon == "app-icon_dark");
+    // the mapped image doesn't exist: the id itself
+    window.resources.remove("app-icon_dark");
+    window.calls = null;
+    window.dispatchThemeChanged();
+    assert(window.calls == ["app-icon_dark", "app-icon"] && window.icon == "app-icon");
+    window.calls = null;
+    window.windowIconId = "app-icon";
+    assert(window.calls == ["app-icon_dark", "app-icon"] && window.icon == "app-icon");
+    // a resource that isn't found: the previous icon and its id stay
+    window.calls = null;
+    window.windowIconId = "missing-icon";
+    assert(window.calls == ["missing-icon"] && window.icon == "app-icon");
+    window.calls = null;
+    window.dispatchThemeChanged();
+    assert(window.calls == ["app-icon_dark", "app-icon"] && window.icon == "app-icon");
+    // an image set directly isn't replaced on a theme change
+    window.windowIcon = DrawBufRef.init;
+    window.calls = null;
+    window.dispatchThemeChanged();
+    assert(window.calls.length == 0 && window.icon == "image");
 }
