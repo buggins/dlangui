@@ -901,20 +901,20 @@ class SDLWindow : Window {
         scope(exit) destroy(iconDraw);
         iconDraw.fill(COLOR_TRANSPARENT);
         iconDraw.drawRescaled(Rect(0, 0, size, size), icon, Rect(0, 0, icon.width, icon.height));
+        _iconResourceId = null; // not replaced on a theme change (#1268)
         setSdlIcon(iconDraw);
     }
 
-    /// sets window icon from a resource: an SVG resource is rendered at MAX_ICON_SIZE (#835)
-    @property override void windowIconId(string resourceId) {
+    /// sets window icon from a resource (windowIconId): an SVG resource is rendered at MAX_ICON_SIZE (#835)
+    override protected bool setWindowIconFromResource(string resourceId) {
         ColorDrawBuf img = windowIconImage(resourceId, MAX_ICON_SIZE, false); // SVG, or an image at least that large
         if (!img)
             img = windowIconImage(resourceId, 32);
-        if (!img) {
-            Log.e("Window icon resource not found: ", resourceId);
-            return;
-        }
+        if (!img)
+            return false;
         scope(exit) destroy(img);
         setSdlIcon(img);
+        return true;
     }
 
     /// after drawing, call to schedule redraw if animation is active

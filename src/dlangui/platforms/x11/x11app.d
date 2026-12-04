@@ -1437,12 +1437,13 @@ class X11Window : DWindow {
             img.drawRescaled(Rect(0, 0, size, size), icon, Rect(0, 0, icon.width, icon.height));
             images ~= img;
         }
+        _iconResourceId = null; // not replaced on a theme change (#1268)
         setNetWmIcon(images);
     }
 
-    /// sets window icon from a resource: an SVG resource is rendered at all icon sizes, another image is scaled down
-    /// to the sizes up to its own size, and to 32x32 (#835)
-    override @property void windowIconId(string resourceId) {
+    /// sets window icon from a resource (windowIconId): an SVG resource is rendered at all icon sizes, another image
+    /// is scaled down to the sizes up to its own size, and to 32x32 (#835)
+    override protected bool setWindowIconFromResource(string resourceId) {
         ColorDrawBuf[] images;
         scope(exit) foreach (img; images) destroy(img);
         foreach (size; ICON_SIZES) {
@@ -1450,11 +1451,10 @@ class X11Window : DWindow {
             if (img)
                 images ~= img;
         }
-        if (!images.length) {
-            Log.e("Window icon resource not found: ", resourceId);
-            return;
-        }
+        if (!images.length)
+            return false;
         setNetWmIcon(images);
+        return true;
     }
 
     uint _lastRedrawEventCode;
