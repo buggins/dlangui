@@ -2338,18 +2338,29 @@ class EditWidgetBase : ScrollWidgetBase, EditableContentListener, MenuItemAction
         if (event.action == MouseAction.Wheel) {
             cancelHoverTimer();
             uint keyFlags = event.flags & (MouseFlag.Shift | MouseFlag.Control | MouseFlag.Alt);
+            int actionId = EditorActions.None;
             if (event.wheelDelta < 0) {
                 if (keyFlags == MouseFlag.Shift)
-                    return handleAction(new Action(EditorActions.ScrollRight));
-                if (keyFlags == MouseFlag.Control)
-                    return handleAction(new Action(EditorActions.ZoomOut));
-                return handleAction(new Action(EditorActions.ScrollLineDown));
+                    actionId = EditorActions.ScrollRight;
+                else if (keyFlags == MouseFlag.Control)
+                    actionId = EditorActions.ZoomOut;
+                else
+                    actionId = EditorActions.ScrollLineDown;
             } else if (event.wheelDelta > 0) {
                 if (keyFlags == MouseFlag.Shift)
-                    return handleAction(new Action(EditorActions.ScrollLeft));
-                if (keyFlags == MouseFlag.Control)
-                    return handleAction(new Action(EditorActions.ZoomIn));
-                return handleAction(new Action(EditorActions.ScrollLineUp));
+                    actionId = EditorActions.ScrollLeft;
+                else if (keyFlags == MouseFlag.Control)
+                    actionId = EditorActions.ZoomIn;
+                else
+                    actionId = EditorActions.ScrollLineUp;
+            }
+            if (actionId != EditorActions.None) {
+                // the action once per wheel step: an event may carry several, at most MAX_WHEEL_STEPS_PER_EVENT
+                // are used (#1314)
+                bool handled;
+                foreach (_; 0 .. wheelStepCount(event.wheelDelta))
+                    handled = handleAction(new Action(actionId)) || handled;
+                return handled;
             }
         }
         cancelHoverTimer();
@@ -3042,11 +3053,15 @@ class SpinCtrl : HorizontalLayout {
 
             override bool onMouseEvent(MouseEvent event) {
                 if(enabled && event.action == MouseAction.Wheel){
-                    // one step in the direction of the wheel: Win32 may report several steps in one event (#1313)
-                    if (event.wheelDelta > 0 && value < max)
-                        value = value + 1;
-                    if (event.wheelDelta < 0 && value > min)
-                        value = value - 1;
+                    // a step per wheel step, an event may carry several (#1314), clamped to min..max; in long, so
+                    // that it can't wrap near int.max or int.min
+                    long newValue = cast(long)value + event.wheelDelta;
+                    if (newValue > max)
+                        newValue = max;
+                    if (newValue < min)
+                        newValue = min;
+                    if (newValue != value)
+                        value = cast(int)newValue;
                     return true;
                 }
                 return super.onMouseEvent(event);

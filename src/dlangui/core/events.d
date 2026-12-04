@@ -1125,6 +1125,25 @@ unittest {
     check([[20, 1]]);
 }
 
+/// the most mouse wheel steps a widget acts on for one event: SDL may report large accelerated values (#1314)
+enum int MAX_WHEEL_STEPS_PER_EVENT = 10;
+
+/// the number of steps (lines, zoom steps) a widget acts on for a mouse wheel delta: its absolute value, at most
+/// MAX_WHEEL_STEPS_PER_EVENT (#1314)
+int wheelStepCount(int wheelDelta) pure nothrow @safe @nogc {
+    int steps = wheelDelta < 0 ? -wheelDelta : wheelDelta;
+    return steps > MAX_WHEEL_STEPS_PER_EVENT || steps < 0 ? MAX_WHEEL_STEPS_PER_EVENT : steps; // < 0: -int.min
+}
+
+unittest {
+    assert(wheelStepCount(0) == 0);
+    assert(wheelStepCount(1) == 1 && wheelStepCount(-1) == 1);
+    assert(wheelStepCount(3) == 3 && wheelStepCount(-3) == 3);
+    assert(wheelStepCount(MAX_WHEEL_STEPS_PER_EVENT) == MAX_WHEEL_STEPS_PER_EVENT);
+    assert(wheelStepCount(40) == MAX_WHEEL_STEPS_PER_EVENT && wheelStepCount(-40) == MAX_WHEEL_STEPS_PER_EVENT);
+    assert(wheelStepCount(int.min) == MAX_WHEEL_STEPS_PER_EVENT);
+}
+
 /// Keyboard actions for KeyEvent
 enum KeyAction : uint {
     /// key is pressed

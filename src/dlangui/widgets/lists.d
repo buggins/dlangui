@@ -1399,8 +1399,8 @@ class ListWidget : WidgetGroup, OnScrollHandler, OnAdapterChangeHandler {
             return _scrollbar.onMouseEvent(event);
         }
         if (event.action == MouseAction.Wheel) {
-            if (_scrollbar && event.wheelDelta) // a zero delta (not a whole step) isn't down (#1313)
-                _scrollbar.sendScrollEvent(event.wheelDelta > 0 ? ScrollAction.LineUp : ScrollAction.LineDown);
+            if (_scrollbar) // a line per wheel step, nothing for a zero delta (#1313, #1314)
+                _scrollbar.scrollByWheel(event.wheelDelta);
             return true;
         }
         if (event.action == MouseAction.ButtonDown && (event.flags & MouseFlag.LButton))
