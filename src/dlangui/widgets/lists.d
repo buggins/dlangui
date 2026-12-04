@@ -628,6 +628,13 @@ class ListWidget : WidgetGroup, OnScrollHandler, OnAdapterChangeHandler {
     /// if true, generate itemClicked on mouse down instead mouse up event
     protected bool _clickOnButtonDown;
 
+    protected bool _rightClickSelects = true;
+    /// true (default): a right button press focuses the list and selects the item under the pointer (#1315); false:
+    /// the list ignores it, for popup lists and lists whose items act as buttons (#1317)
+    @property bool rightClickSelects() { return _rightClickSelects; }
+    /// ditto
+    @property ListWidget rightClickSelects(bool value) { _rightClickSelects = value; return this; }
+
     /// returns rectangle for item (not scrolled, first item starts at 0,0)
     Rect itemRectNoScroll(int index) {
         if (index < 0 || index >= _itemRects.length)
@@ -1380,7 +1387,8 @@ class ListWidget : WidgetGroup, OnScrollHandler, OnAdapterChangeHandler {
         //Log.d("onMouseEvent ", id, " ", event.action, "  (", event.x, ",", event.y, ")");
         // a right button press focuses the list and selects the item under the pointer before the base class shows
         // the context menu, so that the menu is for that item (#1315)
-        immutable bool rightPress = event.action == MouseAction.ButtonDown && event.button == MouseButton.Right;
+        immutable bool rightPress = _rightClickSelects && event.action == MouseAction.ButtonDown
+            && event.button == MouseButton.Right;
         int rightPressIndex = -1; // the item for the selection, the context menu and the click
         if (rightPress) {
             setFocus();
@@ -1438,7 +1446,8 @@ class ListWidget : WidgetGroup, OnScrollHandler, OnAdapterChangeHandler {
                 if (itemEnabled(i))
                     setHoverItem(i);
             }
-            if (event.button == MouseButton.Left || event.button == MouseButton.Right) {
+            // only the left button clicks an item; a right click selects it and shows the context menu (#1317)
+            if (event.button == MouseButton.Left) {
                 if ((_clickOnButtonDown && event.action == MouseAction.ButtonDown) || (!_clickOnButtonDown && event.action == MouseAction.ButtonUp)) {
                     if (itemEnabled(i)) {
                         itemClicked(i);
@@ -1672,6 +1681,34 @@ unittest {
         list.onMouseEvent(move);
         assert(list.selectedItemIndex == 2 && list.focusRequests == focusRequests);
     }
+    // only the left button clicks an item, on its release or with clickOnButtonDown on its press (#1317)
+    int[] clicked;
+    list.itemClick = delegate(Widget source, int itemIndex) {
+        clicked ~= itemIndex;
+        return true;
+    };
+    bool release(MouseButton button, int y) {
+        auto event = new MouseEvent(MouseAction.ButtonUp, button, 0, 10, cast(short)y);
+        scope(exit) destroy(event);
+        return list.onMouseEvent(event);
+    }
+    press(MouseButton.Right, MouseFlag.RButton, 10);
+    release(MouseButton.Right, 10);
+    assert(clicked.length == 0 && list.selectedItemIndex == 0);
+    press(MouseButton.Left, MouseFlag.LButton, 30);
+    release(MouseButton.Left, 30);
+    assert(clicked == [1]);
+    list._clickOnButtonDown = true;
+    clicked = null;
+    press(MouseButton.Right, MouseFlag.RButton, 50);
+    assert(clicked.length == 0);
+    press(MouseButton.Left, MouseFlag.LButton, 10);
+    assert(clicked == [0]);
+    // rightClickSelects off: a right press neither selects nor focuses (#1317)
+    list.rightClickSelects = false;
+    immutable int focusBefore = list.focusRequests;
+    press(MouseButton.Right, MouseFlag.RButton, 50);
+    assert(list.selectedItemIndex == 0 && list.focusRequests == focusBefore && clicked == [0]);
 }
 
 //import dlangui.widgets.metadata;
