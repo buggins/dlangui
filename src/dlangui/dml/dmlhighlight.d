@@ -619,8 +619,8 @@ class DMLSyntaxSupport : SyntaxSupport {
             dstring txt = _content.fillSpace(spacex);
             EditOperation op2 = new EditOperation(EditAction.Replace, TextRange(TextPosition(line, 0), TextPosition(line, lineMeasurement.firstNonSpace >= 0 ? lineMeasurement.firstNonSpace : 0)), [txt]);
             _opInProgress = true;
+            scope(exit) _opInProgress = false; // also if it throws: else no more smart indents
             _content.performOperation(op2, source);
-            _opInProgress = false;
         }
     }
 
@@ -641,8 +641,8 @@ class DMLSyntaxSupport : SyntaxSupport {
                 txt = txt ~ "}";
                 EditOperation op2 = new EditOperation(EditAction.Replace, TextRange(TextPosition(line, 0), TextPosition(line, lineMeasurement.firstNonSpace >= 0 ? lineMeasurement.firstNonSpace + 1 : 0)), [txt]);
                 _opInProgress = true;
+                scope(exit) _opInProgress = false; // also if it throws: else no more smart indents
                 _content.performOperation(op2, source);
-                _opInProgress = false;
             }
         }
     }
@@ -664,3 +664,162 @@ class DMLSyntaxSupport : SyntaxSupport {
 
 }
 
+
+/// Undo and redo of an Enter don't run the smart indent again: the operation they pass is the undone one, whose
+/// line may not exist any more (buggins/dlangide#195, #1330: range violation) or may be another line, which got indented
+unittest {
+    // calls the smart indent as the editor does (EditWidgetBase.onContentChange): for its own edits
+    static class Indenter : EditableContentListener {
+        override void onContentChange(EditableContent content, EditOperation operation, ref TextRange rangeBefore,
+                ref TextRange rangeAfter, Object source) {
+            if (source is this && operation.action != EditAction.ReplaceContent
+                    && operation.action != EditAction.SaveContent)
+                content.applySmartIndent(operation, this);
+        }
+    }
+    foreach (tail; [""d, "\nX"d]) {
+        dstring before = "    Foo {Bar}"d ~ tail;
+        dstring after = "    Foo {\n        Bar}"d ~ tail; // indented one tab deeper than the line with the '{'
+        auto content = new EditableContent(true);
+        content.text = before;
+        content.syntaxSupport = new DMLSyntaxSupport("");
+        auto indenter = new Indenter;
+        content.contentChanged = indenter;
+        auto enter = new EditOperation(EditAction.Replace, TextRange(TextPosition(0, 9), TextPosition(0, 9)), [""d, ""d]);
+        assert(content.performOperation(enter, indenter));
+        assert(content.text == after);
+        int undos;
+        while (content.hasUndo) {
+            assert(content.undo(indenter));
+            undos++;
+        }
+        assert(undos == 2); // the indent, then the Enter
+        assert(content.text == before);
+        int redos;
+        while (content.hasRedo) {
+            assert(content.redo(indenter));
+            redos++;
+        }
+        assert(redos == 2); // an indent run by the redo of the Enter would have dropped the redo of the indent
+        assert(content.text == after);
+        // new edits are indented again, after a redo and after an undo
+        assert(content.performOperation(new EditOperation(EditAction.Replace,
+                TextRange(TextPosition(1, 12), TextPosition(1, 12)), [""d, ""d]), indenter));
+        assert(content.text == "    Foo {\n        Bar}\n        "d ~ tail);
+        foreach (i; 0 .. 4)
+            assert(content.undo(indenter));
+        assert(content.text == before);
+        assert(content.performOperation(new EditOperation(EditAction.Replace,
+                TextRange(TextPosition(0, 9), TextPosition(0, 9)), [""d, ""d]), indenter));
+        assert(content.text == after);
+    }
+}
+
+/// Only the undone or redone operation skips the smart indent (#1330): an edit a listener makes while an undo
+/// notifies is indented, and after an undo nested in a listener the outer undo's operation is skipped again
+unittest {
+    static class Indenter : EditableContentListener {
+        override void onContentChange(EditableContent content, EditOperation operation, ref TextRange rangeBefore,
+                ref TextRange rangeAfter, Object source) {
+            if (source is this && operation.action != EditAction.ReplaceContent
+                    && operation.action != EditAction.SaveContent)
+                content.applySmartIndent(operation, this);
+        }
+    }
+    // reacts once to the next change: types an Enter (as `editor`), or undoes
+    static class Reactor : EditableContentListener {
+        Object editor;
+        bool enter, undo, redo;
+        override void onContentChange(EditableContent content, EditOperation operation, ref TextRange rangeBefore,
+                ref TextRange rangeAfter, Object source) {
+            if (enter) {
+                enter = false;
+                assert(content.performOperation(new EditOperation(EditAction.Replace,
+                        TextRange(TextPosition(0, 9), TextPosition(0, 9)), [""d, ""d]), editor));
+            } else if (undo) {
+                undo = false;
+                assert(content.undo(this));
+            } else if (redo) {
+                redo = false;
+                assert(content.redo(this));
+            }
+        }
+    }
+    auto other = new Object;
+    auto content = new EditableContent(true);
+    content.text = "    Foo {Bar}\nX"d;
+    content.syntaxSupport = new DMLSyntaxSupport("");
+    auto indenter = new Indenter;
+    auto reactor = new Reactor;
+    reactor.editor = indenter;
+    content.contentChanged.connect(reactor); // notified first
+    content.contentChanged.connect(indenter);
+    // an edit made while an undo notifies is indented
+    assert(content.performOperation(new EditOperation(EditAction.Replace,
+            TextRange(TextPosition(1, 1), TextPosition(1, 1)), ["Z"d]), other));
+    reactor.enter = true;
+    assert(content.undo(other));
+    assert(content.text == "    Foo {\n        Bar}\nX"d);
+    // an undo nested in the notification of an undone Enter: the Enter still skips the smart indent, which would
+    // indent the "X" line now at its newRange
+    content.text = "    Foo {Bar}\nX"d;
+    assert(content.performOperation(new EditOperation(EditAction.Replace,
+            TextRange(TextPosition(0, 13), TextPosition(0, 13)), ["Z"d]), other));
+    assert(content.performOperation(new EditOperation(EditAction.Replace,
+            TextRange(TextPosition(0, 9), TextPosition(0, 9)), [""d, ""d]), other)); // not indented: not the editor's
+    assert(content.text == "    Foo {\nBar}Z\nX"d);
+    reactor.undo = true;
+    assert(content.undo(indenter));
+    assert(content.text == "    Foo {Bar}\nX"d);
+    // the same for a redo nested in the notification of a redone Enter
+    content.text = "    Foo {Bar}\nX"d;
+    assert(content.performOperation(new EditOperation(EditAction.Replace,
+            TextRange(TextPosition(0, 9), TextPosition(0, 9)), [""d, ""d]), other));
+    assert(content.performOperation(new EditOperation(EditAction.Replace,
+            TextRange(TextPosition(2, 1), TextPosition(2, 1)), ["Z"d]), other));
+    assert(content.undo(other)); // the "Z"
+    assert(content.undo(other)); // the Enter
+    assert(content.text == "    Foo {Bar}\nX"d);
+    reactor.redo = true;
+    assert(content.redo(indenter)); // the Enter; the reactor redoes the "Z"
+    assert(content.text == "    Foo {\nBar}\nXZ"d);
+}
+
+/// A smart indent whose edit throws doesn't turn the smart indent off for good (#1330 review)
+unittest {
+    auto content = new EditableContent(true);
+    content.text = "    Foo {Bar}"d;
+    auto syntax = new DMLSyntaxSupport("");
+    content.syntaxSupport = syntax;
+    auto other = new Object;
+    auto enter = new EditOperation(EditAction.Replace, TextRange(TextPosition(0, 9), TextPosition(0, 9)), [""d, ""d]);
+    assert(content.performOperation(enter, other)); // no listener: not indented
+    assert(content.text == "    Foo {\nBar}"d);
+    content.readOnly = true;
+    bool thrown;
+    try {
+        syntax.applySmartIndent(enter, other);
+    } catch (Exception e) { // expected: "content is readonly"
+        thrown = true;
+    }
+    assert(thrown);
+    content.readOnly = false;
+    syntax.applySmartIndent(enter, other);
+    assert(content.text == "    Foo {\n        Bar}"d);
+    // the same for the indent of a typed '}'
+    content.text = "    Foo {\n  "d;
+    auto brace = new EditOperation(EditAction.Replace, TextRange(TextPosition(1, 2), TextPosition(1, 2)), ["}"d]);
+    assert(content.performOperation(brace, other));
+    assert(content.text == "    Foo {\n  }"d);
+    content.readOnly = true;
+    thrown = false;
+    try {
+        syntax.applySmartIndent(brace, other);
+    } catch (Exception e) { // expected: "content is readonly"
+        thrown = true;
+    }
+    assert(thrown);
+    content.readOnly = false;
+    syntax.applySmartIndent(brace, other);
+    assert(content.text == "    Foo {\n    }"d);
+}
