@@ -1459,6 +1459,8 @@ class Win32Window : Window {
     }
 
     private bool _mouseTracking;
+    // raw wheel deltas not yet a whole step, vertical and horizontal (#1313)
+    private WheelDeltaAccumulator _wheelDeltaV, _wheelDeltaH;
     private bool onMouse(uint message, uint flags, short x, short y) {
         debug(DebugMouseEvents) Log.d("Win32 Mouse Message ", message, " flags=", flags, " x=", x, " y=", y);
         MouseButton button = MouseButton.None;
@@ -1511,7 +1513,14 @@ class Win32Window : Window {
             case WM_MOUSEHWHEEL_:
                 {
                     action = MouseAction.Wheel;
-                    wheelDelta = (cast(short)(flags >> 16)) / 120;
+                    // high-resolution wheels and touchpads send parts of a notch (120): an event for each whole
+                    // step, none until the parts add up to one (#1313). Shift and Ctrl choose what the wheel
+                    // scrolls: a change drops the remainder
+                    short rawDelta = cast(short)(flags >> 16);
+                    uint time = cast(uint)GetMessageTime();
+                    uint context = flags & (MK_SHIFT | MK_CONTROL);
+                    wheelDelta = message == WM_MOUSEHWHEEL_ ? _wheelDeltaH.add(rawDelta, time, context)
+                        : _wheelDeltaV.add(rawDelta, time, context);
                     if (message == WM_MOUSEHWHEEL_) {
                         // horizontal wheel (#1053): Shift + wheel, as scroll widgets expect; right is positive here,
                         // left +1 / right -1 as in the other backends
@@ -1564,6 +1573,9 @@ class Win32Window : Window {
                 _mouseTracking = TrackMouseEvent(&tme) != 0;
             }
         }
+        // a part of a wheel notch: no event until the parts add up to a step (#1313)
+        if (action == MouseAction.Wheel && !wheelDelta)
+            return true;
         MouseEvent event = new MouseEvent(action, button, cast(ushort)flags, x, y, wheelDelta);
         event.lbutton = _lbutton;
         event.rbutton = _rbutton;

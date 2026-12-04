@@ -1042,6 +1042,89 @@ class MouseEvent {
 
 }
 
+/**
+    Turns raw wheel deltas into whole wheel steps, keeping the remainder for the next message (#1313). Win32 sends
+    120 (WHEEL_DELTA) per notch, and smaller deltas from high-resolution wheels and touchpads: a step is returned when
+    they add up to 120. The remainder is dropped when the direction or the context (e.g. the modifier keys, which
+    choose the scroll axis) changes, and after a pause, so that an old remainder doesn't complete a later step. One
+    accumulator per window and axis: a remainder left over the cursor moving to another widget within the pause
+    completes a step there (at most one notch).
+ */
+struct WheelDeltaAccumulator {
+    /// raw delta of one wheel notch (Win32 WHEEL_DELTA)
+    enum int notchDelta = 120;
+    /// a pause longer than this between two deltas (in milliseconds) drops the remainder
+    enum int resetPauseMs = 1000;
+
+    private int _remainder;
+    private uint _lastTime;
+    private uint _context;
+
+    /**
+        Adds raw delta, received at timeMs (a millisecond clock that may wrap, e.g. Win32 GetMessageTime()) in
+        context; returns the whole steps it completes, with the sign of the raw delta (the caller maps it to the
+        direction of MouseEvent.wheelDelta), or 0 if none. A time earlier than the previous one (a stale message
+        time) isn't a pause.
+     */
+    short add(int delta, uint timeMs, uint context = 0, int unit = notchDelta) pure nothrow @safe @nogc {
+        // signed: the clock wraps, and an earlier time gives a negative difference
+        immutable int sinceLast = cast(int)(timeMs - _lastTime);
+        if (_remainder != 0 && ((delta > 0 && _remainder < 0) || (delta < 0 && _remainder > 0)
+                || context != _context || sinceLast > resetPauseMs))
+            _remainder = 0;
+        if (_remainder == 0 || sinceLast > 0)
+            _lastTime = timeMs; // the latest time; without a remainder any time, there is nothing to drop
+        _context = context;
+        int total = _remainder + delta;
+        int steps = total / unit; // toward zero: the remainder keeps the sign of the direction
+        _remainder = total - steps * unit;
+        if (steps > short.max)
+            steps = short.max;
+        if (steps < -short.max)
+            steps = -short.max;
+        return cast(short)steps;
+    }
+}
+
+unittest {
+    WheelDeltaAccumulator acc;
+    uint time = uint.max - 500; // the clock wraps during the test
+    // each raw delta, 10 ms after the previous one, and the steps it completes
+    void check(int[2][] deltasAndSteps, uint context = 0) {
+        foreach (ds; deltasAndSteps) {
+            time += 10;
+            assert(acc.add(ds[0], time, context) == ds[1]);
+        }
+    }
+    // whole notches
+    check([[120, 1], [-240, -2]]);
+    // small deltas add up to a step, the remainder stays for the next one
+    check([[40, 0], [40, 0], [40, 1]]);
+    check([[100, 0], [100, 1], [40, 1]]);
+    // a change of direction drops the remainder: 60 up, then 120 down is one step down
+    check([[60, 0], [-30, 0], [-30, 0], [-60, -1]]);
+    check([[-150, -1], [-90, -1]]);
+    check([[0, 0], [120, 1]]);
+    // a change of context drops the remainder (e.g. Shift pressed: another axis), the same context keeps it
+    check([[90, 0]]);
+    check([[30, 0], [30, 0], [60, 1]], 4);
+    check([[60, 0]], 4);
+    check([[60, 1]], 4);
+    // a pause drops the remainder, a pause of exactly resetPauseMs doesn't
+    check([[90, 0]]);
+    time += WheelDeltaAccumulator.resetPauseMs;
+    check([[30, 0], [90, 1]]);
+    check([[90, 0]]);
+    time += WheelDeltaAccumulator.resetPauseMs - 10;
+    check([[30, 1]]);
+    // an earlier time (a stale message time) isn't a pause
+    check([[90, 0]]);
+    time -= 50;
+    check([[10, 0]]);
+    time += 30;
+    check([[20, 1]]);
+}
+
 /// Keyboard actions for KeyEvent
 enum KeyAction : uint {
     /// key is pressed

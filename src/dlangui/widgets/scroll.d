@@ -145,14 +145,17 @@ class ScrollWidgetBase :  WidgetGroup, OnScrollHandler {
     /// process mouse event; return true if event is processed by widget.
     override bool onMouseEvent(MouseEvent event) {
         if (event.action == MouseAction.Wheel) {
+            // a zero delta (not a whole step) scrolls nothing, it isn't down (#1313)
             if (event.flags == MouseFlag.Shift) {
                 if (_hscrollbar) {
-                    _hscrollbar.sendScrollEvent(event.wheelDelta > 0 ? ScrollAction.LineUp : ScrollAction.LineDown);
+                    if (event.wheelDelta)
+                        _hscrollbar.sendScrollEvent(event.wheelDelta > 0 ? ScrollAction.LineUp : ScrollAction.LineDown);
                     return true;
                 }
             } else if (event.flags == 0) {
                 if (_vscrollbar) {
-                    _vscrollbar.sendScrollEvent(event.wheelDelta > 0 ? ScrollAction.LineUp : ScrollAction.LineDown);
+                    if (event.wheelDelta)
+                        _vscrollbar.sendScrollEvent(event.wheelDelta > 0 ? ScrollAction.LineUp : ScrollAction.LineDown);
                     return true;
                 }
             }
@@ -783,6 +786,38 @@ unittest {
         scope(exit) destroy(scroll);
         assert(scroll.hscrollbar.visibility == (contentWidth > 200 ? Visibility.Visible : Visibility.Gone));
     }
+}
+
+// mouse wheel: a positive delta scrolls up or left, a negative one down or right, a zero delta (Win32: not a whole
+// step yet) nothing (#1313)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    auto _ = useTestTheme();
+
+    auto scroll = new ScrollWidget("scroll");
+    scope(exit) destroy(scroll);
+    useFixedSizeScrollBars(scroll);
+    scroll.contentWidget = new Widget("content").minWidth(1000).minHeight(1000);
+    scroll.measure(200, 150);
+    scroll.layout(Rect(0, 0, 200, 150));
+    scroll.vscrollbar.sendScrollEvent(ScrollAction.SliderMoved, 500);
+    scroll.hscrollbar.sendScrollEvent(ScrollAction.SliderMoved, 500);
+    immutable Point start = scroll.scrollPos;
+    assert(start == Point(500, 500));
+    Point wheel(short delta, ushort flags = 0) {
+        auto event = new MouseEvent(MouseAction.Wheel, MouseButton.None, flags, 10, 10, delta);
+        scope(exit) destroy(event);
+        assert(scroll.onMouseEvent(event));
+        return scroll.scrollPos;
+    }
+    assert(wheel(0) == start);
+    assert(wheel(0, MouseFlag.Shift) == start);
+    Point up = wheel(1);
+    assert(up.x == start.x && up.y < start.y);
+    assert(wheel(-1) == start);
+    Point left = wheel(1, MouseFlag.Shift);
+    assert(left.y == start.y && left.x < start.x);
+    assert(wheel(-1, MouseFlag.Shift) == start);
 }
 
 // the Auto scrollbar decision compares autoScrollbarContentSize(), which subclasses override (EditBox: room after
