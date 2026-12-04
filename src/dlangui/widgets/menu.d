@@ -766,6 +766,14 @@ class MenuWidgetBase : ListWidget {
     }
 
 
+    /// menus ignore right button presses and releases: no focus, selection or click (#1317)
+    override bool onMouseEvent(MouseEvent event) {
+        if (event.button == MouseButton.Right
+                && (event.action == MouseAction.ButtonDown || event.action == MouseAction.ButtonUp))
+            return true;
+        return super.onMouseEvent(event);
+    }
+
     protected MenuItem _ignoreItemSelection;
     protected bool _selectionChangingInProgress;
     /// override to handle change of selection
@@ -1248,4 +1256,32 @@ class PopupMenu : MenuWidgetBase {
         styleId = STYLE_POPUP_MENU;
         selectOnHover = true;
     }
+}
+
+// menus ignore right button presses (#1317)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    auto _ = useTestTheme();
+    // ListWidget focuses on a right press: counted here, setFocus() does nothing without a window
+    static class TestMenu : MainMenu {
+        int focusRequests;
+        this(MenuItem item) {
+            super(item);
+        }
+        override Widget setFocus(FocusReason reason = FocusReason.Unspecified) {
+            focusRequests++;
+            return this;
+        }
+    }
+    MenuItem items = new MenuItem(null);
+    MenuItem file = new MenuItem(new Action(1, "File"d));
+    file.add(new Action(2, "Open"d));
+    items.add(file);
+    auto menu = new TestMenu(items);
+    scope(exit) destroy(menu);
+    // a right press (a release can't be checked here: the menu isn't laid out without fonts, so no item is hit)
+    auto event = new MouseEvent(MouseAction.ButtonDown, MouseButton.Right, MouseFlag.RButton, 5, 5);
+    scope(exit) destroy(event);
+    assert(menu.onMouseEvent(event));
+    assert(menu.focusRequests == 0 && menu.selectedItemIndex == -1);
 }

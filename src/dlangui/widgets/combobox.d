@@ -131,6 +131,8 @@ class ComboBoxBase : HorizontalLayout, OnClickHandler {
         if (!_adapter || !_adapter.itemCount)
             return; // don't show empty popup
         _popupList = createPopup();
+        // a right click would highlight an item that isn't the value, with nothing to commit it (#1317)
+        _popupList.rightClickSelects = false;
         _popup = window.showPopup(_popupList, this, PopupAlign.Below | PopupAlign.FitAnchorSize);
         _popup.flags = PopupFlags.CloseOnClickOutside;
         _popup.styleId = STYLE_POPUP_MENU;

@@ -576,6 +576,7 @@ class FileDialog : Dialog, CustomGridCellAdapter {
             res.selectItem(-1);
             return true;
         };
+        res.rightClickSelects = false; // the places act as buttons: no selection left by a right click (#1317)
         res.focusable = true;
         debug Log.d("root list styleId=", res.styleId);
         return res;
