@@ -264,12 +264,24 @@ class TreeItem {
         return false;
     }
     void expand() {
-        _expanded = true;
+        if (!_expanded) {
+            _expanded = true;
+            onExpandedStateChanged();
+        }
         if (_parent)
             _parent.expand();
     }
     void collapse() {
-        _expanded = false;
+        if (_expanded) {
+            _expanded = false;
+            onExpandedStateChanged();
+        }
+    }
+    /// the tree widget refreshes its rows (expanders, visibility of children) also when expand() or collapse() is
+    /// called directly (#1334); the expandedChange signal stays for toggles (toggleExpand)
+    protected void onExpandedStateChanged() {
+        if (auto r = root)
+            r.onStateChange();
     }
     /// expand this node and all children
     void expandAll() {
@@ -501,6 +513,12 @@ class TreeItems : TreeItem {
         return this;
     }
 
+    /// called by items when their expanded state changes: the tree widget refreshes its rows
+    void onStateChange() {
+        if (stateListener.assigned)
+            stateListener(this);
+    }
+
     /// called by items when text, icon or marks change
     void onItemChange(TreeItem item, bool sizeChanged) {
         if (itemChangeListener.assigned)
@@ -509,7 +527,13 @@ class TreeItems : TreeItem {
 
     protected bool _noCollapseForSingleTopLevelItem;
     @property bool noCollapseForSingleTopLevelItem() { return _noCollapseForSingleTopLevelItem; }
-    @property TreeItems noCollapseForSingleTopLevelItem(bool flg) { _noCollapseForSingleTopLevelItem = flg; return this; }
+    @property TreeItems noCollapseForSingleTopLevelItem(bool flg) {
+        if (_noCollapseForSingleTopLevelItem != flg) {
+            _noCollapseForSingleTopLevelItem = flg;
+            onUpdate(this); // indentation and expanders of the item widgets change: recreate them
+        }
+        return this;
+    }
 
     protected TreeItem _selectedItem;
     protected TreeItem _defaultItem;
@@ -560,8 +584,7 @@ class TreeItems : TreeItem {
             item.expand();
             expandChanged = true;
         }
-        if (stateListener.assigned)
-            stateListener(this);
+        // expand() and collapse() notified the state listener
         if (expandChanged && expandListener.assigned)
             expandListener(this, item);
     }
@@ -728,14 +751,7 @@ class TreeItemWidget : HorizontalLayout {
         //for (int i = 1; i < _item.level; i++)
         //    tabText ~= singleTab;
         //_tab.text = cast(dstring)tabText;
-        int level = _item.level - 1;
-        if (!_item.root.canCollapseTopLevel())
-            level--;
-        if (level < 0)
-            level = 0;
-        int w = level * style.font.size * 3 / 4;
-        _tab.minWidth = w;
-        _tab.maxWidth = w;
+        updateTab();
         if (_item.canCollapse()) {
             _expander = new ImageWidget("expander", _item.hasChildren && _item.expanded ? "arrow_right_down_black" : "arrow_right_hollow");
             _expander.styleId = STYLE_TREE_ITEM_EXPAND_ICON;
@@ -781,6 +797,10 @@ class TreeItemWidget : HorizontalLayout {
         if (_expander)
             addChild(_expander);
         addChild(_body);
+        // visibility (Gone under collapsed items), expander and selection from the item now, while the row has no
+        // window: set later, each change invalidates and walks the window's widgets, for every row (#1334: about
+        // 45 s for 13,000 rows on Windows)
+        applyItemState();
     }
 
     override void layout(Rect rc) {
@@ -858,6 +878,30 @@ class TreeItemWidget : HorizontalLayout {
         return r ? visibleTreeItemMarks(_item.marks, r.markDefs) : null;
     }
 
+    protected int _tabWidth = -1;
+
+    /// indentation of the item's level: 3/4 of the font size per level
+    protected int levelIndent() {
+        int level = _item.level - 1;
+        if (!_item.root.canCollapseTopLevel())
+            level--;
+        if (level < 0)
+            level = 0;
+        return level * style.font.size * 3 / 4;
+    }
+
+    /// set the width of the indentation from the level and the font (again after a theme or DPI change, #1334);
+    /// returns true if it changed
+    protected bool updateTab() {
+        int w = levelIndent();
+        if (w == _tabWidth)
+            return false;
+        _tabWidth = w;
+        _tab.minWidth = w;
+        _tab.maxWidth = w;
+        return true;
+    }
+
     /// item text; in console mode followed by the characters of set marks
     protected dstring labelText() {
         dstring txt = _item.text;
@@ -874,11 +918,15 @@ class TreeItemWidget : HorizontalLayout {
 
     protected string _shownIconRes;
 
-    /// the icon with mark overlays is built from the theme's drawables: build it again for the new theme
+    /// the icon with mark overlays is built from the theme's drawables: build it again for the new theme;
+    /// a language change comes here too: the text of a resource id may have changed; the indentation follows the font
     override void onThemeChanged() {
         super.onThemeChanged();
-        if (_icon && visibleMarks().length)
-            updateIcon();
+        bool sizeChanged = updateFromItem();
+        if (updateTab()) // the font size may have changed
+            sizeChanged = true;
+        if (sizeChanged)
+            requestLayout();
     }
 
     /// set the icon drawable: plain icon, or icon with mark overlays (no relayout: the size stays the same)
@@ -950,8 +998,15 @@ class TreeItemWidget : HorizontalLayout {
     }
 
     void updateWidget() {
+        applyItemState();
+    }
+
+    /// the row's state from the item; not virtual: the constructor calls it (#1334)
+    private void applyItemState() {
         if (_expander) {
-            _expander.drawable = _item.expanded ? "arrow_right_down_black" : "arrow_right_hollow";
+            // as in the constructor: the arrow only for items with children
+            _expander.drawable = _item.hasChildren && _item.expanded ? "arrow_right_down_black" : "arrow_right_hollow";
+            _expander.visibility = _item.hasChildren ? Visibility.Visible : Visibility.Invisible;
         }
         if (_item.isVisible)
             visibility = Visibility.Visible;
@@ -1083,6 +1138,7 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
         _contentWidget.removeAllChildren();
         addWidgets(_tree);
         _needUpdateWidgets = false;
+        _needUpdateWidgetStates = true; // new rows are visible and not selected: set visibility, selection (#1334)
     }
 
     void clearAllItems() {
@@ -1110,6 +1166,14 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
         if (_needUpdateWidgetStates)
             updateWidgetStates();
         super.layout(rc);
+    }
+
+    /// rows waiting to be recreated may show destroyed items (e.g. after items.clear() while the tree is hidden):
+    /// recreate them before they get the theme change (#1334)
+    override void onThemeChanged() {
+        if (_needUpdateWidgets)
+            updateWidgets();
+        super.onThemeChanged();
     }
 
     override Point minimumVisibleContentSize() {
@@ -1268,12 +1332,6 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
         }
         return true;
     }
-
-    override void invalidate()
-    {
-        super.invalidate();
-        updateWidgets();
-    }
 }
 
 /// Tree widget with items which can have icons and labels
@@ -1286,4 +1344,151 @@ class TreeWidget :  TreeWidgetBase {
     this(string ID, ScrollBarMode hscrollbarMode = ScrollBarMode.Visible, ScrollBarMode vscrollbarMode = ScrollBarMode.Visible) {
         super(ID, hscrollbarMode, vscrollbarMode);
     }
+}
+
+/// invalidate() keeps the item widgets (#1334: every scroll step recreated all of them); changes that need new
+/// widgets still get them
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    auto _ = useTestTheme();
+    static class TestTree : TreeWidget {
+        this() { super("test_tree"); }
+        // TreeItemWidget needs fonts, which unittests don't have
+        override protected Widget createItemWidget(TreeItem item) { return new Widget(item.id); }
+        Widget[] itemWidgets() {
+            Widget[] res;
+            foreach (i; 0 .. _contentWidget.childCount)
+                res ~= _contentWidget.child(i);
+            return res;
+        }
+        void updateIfNeeded() {
+            if (_needUpdateWidgets)
+                updateWidgets();
+        }
+        @property bool needsUpdate() { return _needUpdateWidgets; }
+        @property bool needsStateUpdate() { return _needUpdateWidgetStates; }
+        void updateStates() { updateWidgetStates(); }
+    }
+    auto tree = new TestTree;
+    scope(exit) destroy(tree);
+    TreeItem a = tree.items.newChild("a", "A"d);
+    a.newChild("a1", "A1"d);
+    tree.items.newChild("b", "B"d);
+    tree.updateIfNeeded();
+    assert(tree.needsStateUpdate); // new rows get their visibility and selection
+    tree.updateStates();
+    Widget[] before = tree.itemWidgets;
+    assert(before.length == 3);
+    tree.invalidate();
+    assert(!tree.needsUpdate);
+    Widget[] after = tree.itemWidgets;
+    assert(after.length == 3);
+    foreach (i; 0 .. 3)
+        assert(after[i] is before[i]);
+    // the top level flag changes indentation and expanders: new widgets, but only when it changes
+    tree.noCollapseForSingleTopLevelItem = true;
+    assert(tree.needsUpdate);
+    tree.updateIfNeeded();
+    tree.noCollapseForSingleTopLevelItem = true;
+    assert(!tree.needsUpdate);
+    // expand() and collapse() called directly refresh the rows, when the state changes
+    tree.updateStates();
+    a.collapse();
+    assert(tree.needsStateUpdate && !tree.needsUpdate);
+    tree.updateStates();
+    a.collapse();
+    assert(!tree.needsStateUpdate);
+    a.expand();
+    assert(tree.needsStateUpdate);
+    tree.updateStates();
+    // rows recreated after a content change get their states (visibility under collapsed items, selection)
+    tree.items.newChild("c", "C"d);
+    assert(tree.needsUpdate);
+    tree.updateStates();
+    assert(!tree.needsStateUpdate);
+    tree.updateIfNeeded();
+    assert(tree.needsStateUpdate && tree.itemWidgets.length == 4);
+    tree.updateStates();
+    // a theme change while rows wait to be recreated (their items are destroyed) recreates them first
+    tree.items.clear();
+    assert(tree.needsUpdate && tree.itemWidgets.length == 4);
+    tree.onThemeChanged();
+    assert(!tree.needsUpdate && tree.itemWidgets.length == 0);
+}
+
+/// TreeItemWidget.onThemeChanged() refreshes the label: the text of a resource id changes with the language without
+/// a notification (#1334; before, any invalidate() recreated the widgets)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    import dlangui.graphics.fonts : Font, FontManager, FontRef, FontList, FontFamily, FontFaceProps, Glyph;
+    import dlangui.core.logger : inGCFinalizer;
+    static class TestFont : Font {
+        static int fontSize = 12;
+        override @property int size() { return fontSize; }
+        override @property int height() { return 14; }
+        override @property int weight() { return 400; }
+        override @property int baseline() { return 12; }
+        override @property bool italic() { return false; }
+        override @property string face() { return "Test"; }
+        override @property FontFamily family() { return FontFamily.SansSerif; }
+        override @property bool isNull() { return false; }
+        override Glyph * getCharGlyph(dchar ch, bool withImage = true) { return null; }
+        override void checkpoint() {}
+        override void cleanup() {}
+        override void clearGlyphCache() {}
+    }
+    // one font for every request
+    static class TestFontManager : FontManager {
+        FontList _fonts;
+        ~this() {
+            if (inGCFinalizer()) return;
+            releaseFallbackFonts();
+            _fonts.clear();
+        }
+        override ref FontRef getFont(int size, int weight, bool italic, FontFamily family, string face) {
+            if (_fonts.length)
+                return _fonts.get(0);
+            return _fonts.add(new TestFont);
+        }
+        override FontFaceProps[] getFaces() { return [FontFaceProps("Test", FontFamily.SansSerif)]; }
+        override void checkpoint() {}
+        override protected void forEachFontList(scope void delegate(ref FontList list) callback) { callback(_fonts); }
+    }
+    if (FontManager.instance !is null)
+        return; // the test needs its own font manager
+    FontManager.instance = new TestFontManager;
+    scope(exit) FontManager.instance = null;
+    auto _ = useTestTheme();
+    auto items = new TreeItems;
+    scope(exit) destroy(items);
+    TreeItem a = items.newChild("a", "A"d);
+    auto w = new TreeItemWidget(a);
+    scope(exit) destroy(w);
+    assert(w._label.text == "A"d);
+    a._text = UIString.fromRaw("A, renamed"d); // as a new language changes the text of a resource id
+    w.onThemeChanged();
+    assert(w._label.text == "A, renamed"d);
+    // the indentation follows the font size after a theme or DPI change
+    TreeItem a1 = a.newChild("a1", "A1"d);
+    auto w1 = new TreeItemWidget(a1);
+    scope(exit) destroy(w1);
+    assert(w1._tabWidth == 9); // level 1 below the top: 3/4 of 12
+    TestFont.fontSize = 24;
+    scope(exit) TestFont.fontSize = 12;
+    w1.onThemeChanged();
+    assert(w1._tabWidth == 18);
+    // a row gets its state when created, before it has a window: under a collapsed item it is hidden at once
+    a.collapse();
+    auto w2 = new TreeItemWidget(a.newChild("a2", "A2"d));
+    scope(exit) destroy(w2);
+    assert(w2.visibility == Visibility.Gone);
+    assert(w.visibility == Visibility.Visible); // a top level row
+    // the expander follows the item: the arrow down only for an expanded item with children, hidden without children
+    a.expand();
+    w.updateWidget();
+    assert(w._expander.drawableId == "arrow_right_down_black" && w._expander.visibility == Visibility.Visible);
+    a.removeChild("a1");
+    a.removeChild("a2");
+    w.updateWidget();
+    assert(w._expander.drawableId == "arrow_right_hollow" && w._expander.visibility == Visibility.Invisible);
 }
