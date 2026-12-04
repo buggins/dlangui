@@ -717,6 +717,9 @@ enum TreeActions : int {
 
 const int DOUBLE_CLICK_TIME_MS = 250;
 
+/// tree level indentation in console builds, in cells (#1335)
+enum CONSOLE_TREE_LEVEL_INDENT = 2;
+
 interface OnTreePopupMenuListener {
     MenuItem onTreeItemPopupMenu(TreeItems source, TreeItem selectedItem);
 }
@@ -880,18 +883,22 @@ class TreeItemWidget : HorizontalLayout {
 
     protected int _tabWidth = -1;
 
-    /// indentation of the item's level: 3/4 of the font size per level
+    /// indentation of the item's level: 3/4 of the font size per level; in console builds whole cells
+    /// (CONSOLE_TREE_LEVEL_INDENT): 3/4 of a one-cell font is no indentation for the first level (#1335)
     protected int levelIndent() {
         int level = _item.level - 1;
         if (!_item.root.canCollapseTopLevel())
             level--;
         if (level < 0)
             level = 0;
-        return level * style.font.size * 3 / 4;
+        static if (BACKEND_GUI)
+            return level * style.font.size * 3 / 4;
+        else
+            return level * CONSOLE_TREE_LEVEL_INDENT;
     }
 
-    /// set the width of the indentation from the level and the font (again after a theme or DPI change, #1334);
-    /// returns true if it changed
+    /// set the width of the indentation from the level and, in GUI builds, the font (again after a theme or DPI
+    /// change, #1334); returns true if it changed
     protected bool updateTab() {
         int w = levelIndent();
         if (w == _tabWidth)
@@ -919,7 +926,8 @@ class TreeItemWidget : HorizontalLayout {
     protected string _shownIconRes;
 
     /// the icon with mark overlays is built from the theme's drawables: build it again for the new theme;
-    /// a language change comes here too: the text of a resource id may have changed; the indentation follows the font
+    /// a language change comes here too: the text of a resource id may have changed; in GUI builds the indentation
+    /// follows the font
     override void onThemeChanged() {
         super.onThemeChanged();
         bool sizeChanged = updateFromItem();
@@ -1472,11 +1480,24 @@ unittest {
     TreeItem a1 = a.newChild("a1", "A1"d);
     auto w1 = new TreeItemWidget(a1);
     scope(exit) destroy(w1);
-    assert(w1._tabWidth == 9); // level 1 below the top: 3/4 of 12
+    static if (BACKEND_GUI)
+        assert(w1._tabWidth == 9); // level 1 below the top: 3/4 of 12
+    else
+        assert(w1._tabWidth == CONSOLE_TREE_LEVEL_INDENT); // whole cells: 3/4 of a one-cell font would be 0 (#1335)
     TestFont.fontSize = 24;
     scope(exit) TestFont.fontSize = 12;
     w1.onThemeChanged();
-    assert(w1._tabWidth == 18);
+    static if (BACKEND_GUI)
+        assert(w1._tabWidth == 18);
+    else
+        assert(w1._tabWidth == CONSOLE_TREE_LEVEL_INDENT); // cells don't change with the font
+    // deeper levels: one more step each
+    auto w3 = new TreeItemWidget(a1.newChild("a11", "A11"d));
+    scope(exit) destroy(w3);
+    static if (BACKEND_GUI)
+        assert(w3._tabWidth == 36); // 2 levels below the top: 2 * 3/4 of 24
+    else
+        assert(w3._tabWidth == 2 * CONSOLE_TREE_LEVEL_INDENT);
     // a row gets its state when created, before it has a window: under a collapsed item it is hidden at once
     a.collapse();
     auto w2 = new TreeItemWidget(a.newChild("a2", "A2"d));
