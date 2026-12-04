@@ -3012,11 +3012,60 @@ class SpinCtrl : HorizontalLayout {
 
     private EditLine linEdit;
     private Button butUp, butDown;
+    /// the value of the last valid text: used while the text is empty or not a number (#1320)
+    private int _lastValue;
 
-
-    @property int value() { return linEdit.text.to!int; }
+    /// the value in the text, clamped to min..max; the last valid value while the text is empty or not a number
+    @property int value() {
+        _lastValue = parseValue(linEdit.text, min, max, _lastValue);
+        return _lastValue;
+    }
+    /// sets the value, clamped to min..max
     @property void value(int val) {
-        linEdit.text = val.to!dstring;
+        _lastValue = val > max ? max : val < min ? min : val;
+        linEdit.text = _lastValue.to!dstring;
+    }
+
+    /**
+        Parses the text of a SpinCtrl without throwing (#1320): an optional minus and digits; a number outside min..max
+        (also one too long for an int) is clamped; empty or other text gives fallback.
+     */
+    private static int parseValue(dstring text, int min, int max, int fallback) pure nothrow @safe @nogc {
+        bool negative = text.length > 0 && text[0] == '-';
+        dstring digits = negative ? text[1 .. $] : text;
+        if (!digits.length)
+            return fallback;
+        long n = 0;
+        foreach (ch; digits) {
+            if (ch < '0' || ch > '9')
+                return fallback;
+            if (n <= int.max) // beyond the int range it is clamped anyway: stop growing, no long overflow
+                n = n * 10 + (ch - '0');
+        }
+        if (negative)
+            n = -n;
+        if (n > max)
+            return max;
+        if (n < min)
+            return min;
+        return cast(int)n;
+    }
+
+    unittest {
+        assert(parseValue("42", 0, 100, 7) == 42);
+        assert(parseValue("", 0, 100, 7) == 7);
+        assert(parseValue("-", -10, 100, 7) == 7);
+        assert(parseValue("4x", 0, 100, 7) == 7);
+        assert(parseValue("1-", -10, 100, 7) == 7);
+        assert(parseValue("-5", -10, 100, 7) == -5);
+        assert(parseValue("-50", -10, 100, 7) == -10);
+        assert(parseValue("150", 0, 100, 7) == 100);
+        assert(parseValue("007", 0, 100, 1) == 7);
+        assert(parseValue("99999999999999999999999", 0, int.max, 7) == int.max);
+        assert(parseValue("18446744073709551617", 0, 100, 7) == 100); // 2^64 + 1: would wrap to 1 in a long
+        assert(parseValue("-99999999999999999999999", int.min, 0, 7) == int.min);
+        assert(parseValue("2147483647", int.min, int.max, 7) == int.max);
+        assert(parseValue("-2147483648", int.min, int.max, 7) == int.min);
     }
 
     override @property bool enabled() { return linEdit.enabled; }
@@ -3038,8 +3087,18 @@ class SpinCtrl : HorizontalLayout {
 
         linEdit = new class EditLine {
             this(){super("linEdit", "0"d);}
+            /// a minus can be typed for a negative range, at the start of the text and only once (#1320)
+            private bool canInsertMinus() {
+                if (this.outer.min >= 0)
+                    return false;
+                TextRange sel = selectionRange;
+                if (!sel.empty)
+                    return sel.start.pos == 0; // replaces the start of the text, with its minus if any
+                return caretPos.pos == 0 && !(text.length && text[0] == '-');
+            }
             override bool onKeyEvent(KeyEvent event) {
-                if (( KeyAction.Text == event.action && event.text[0].isDigit)
+                if (( KeyAction.Text == event.action && event.text.length
+                        && (event.text[0].isDigit || (event.text[0] == '-' && canInsertMinus())))
                     || event.keyCode == KeyCode.BACK
                     || event.keyCode == KeyCode.DEL
                     || event.keyCode == KeyCode.LEFT
@@ -3054,33 +3113,34 @@ class SpinCtrl : HorizontalLayout {
             override bool onMouseEvent(MouseEvent event) {
                 if(enabled && event.action == MouseAction.Wheel){
                     // a step per wheel step, an event may carry several (#1314), clamped to min..max; in long, so
-                    // that it can't wrap near int.max or int.min
+                    // that it can't wrap near int.max or int.min. The SpinCtrl's range, not the constructor's
+                    // (#1320); always set: an out-of-range text gets the value's text even at a limit
                     long newValue = cast(long)value + event.wheelDelta;
-                    if (newValue > max)
-                        newValue = max;
-                    if (newValue < min)
-                        newValue = min;
-                    if (newValue != value)
-                        value = cast(int)newValue;
+                    if (newValue > this.outer.max)
+                        newValue = this.outer.max;
+                    if (newValue < this.outer.min)
+                        newValue = this.outer.min;
+                    value = cast(int)newValue;
                     return true;
                 }
                 return super.onMouseEvent(event);
             }
         };
 
-        linEdit.addOnFocusChangeListener((w, t){
-            if(linEdit.text == "")
-                linEdit.text = "0";
-            if(linEdit.text.to!int > max)
-                value = max;
-            if(linEdit.text.to!int < min)
-                value = min;
+        linEdit.addOnFocusChangeListener((w, focused){
+            // when the focus leaves: an empty, invalid or out-of-range text gets the value's text (the last valid
+            // value for empty or invalid text); only if it differs, as setting the text drops the selection and moves
+            // the caret (#1320)
+            if (!focused) {
+                dstring normalized = value.to!dstring;
+                if (linEdit.text != normalized)
+                    linEdit.text = normalized;
+            }
             return true;
         });
 
         linEdit.minHeight = 35;
-        if(initialVal != 0)
-            value = initialVal;
+        value = initialVal;
         addChild(linEdit);
 
 
@@ -3098,17 +3158,16 @@ class SpinCtrl : HorizontalLayout {
 
         addChild(butContainer);
 
+        // always set: an out-of-range text gets the value's text even at a limit (#1320)
         butUp.click = delegate(Widget w) {
-            immutable val = linEdit.text.to!int;
-            if(val < max )
-                linEdit.text = (val + 1).to!dstring;
+            immutable val = value;
+            value = val < this.max ? val + 1 : val; // the SpinCtrl's range, not the constructor's (#1320)
             return true;
         };
 
         butDown.click = delegate(Widget w) {
-            immutable val = linEdit.text.to!int;
-            if(val > min )
-                linEdit.text = (val - 1).to!dstring;
+            immutable val = value;
+            value = val > this.min ? val - 1 : val;
             return true;
         };
 
