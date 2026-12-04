@@ -780,10 +780,18 @@ class MenuWidgetBase : ListWidget {
     override protected void selectionChanged(int index, int previouslySelectedItem = -1) {
         debug(DebugMenus) Log.d("menu ", id, " selectionChanged ", index, ", ", previouslySelectedItem, " _selectedItemIndex=", _selectedItemIndex);
         _selectionChangingInProgress = true;
+        // on every exit: if it stayed set, onPopupClosed() would never close the main menu again (#1318)
+        scope(exit)
+            _selectionChangingInProgress = false;
         MenuItemWidget itemWidget = index >= 0 ? cast(MenuItemWidget)_adapter.itemWidget(index) : null;
         MenuItemWidget prevWidget = previouslySelectedItem >= 0 ? cast(MenuItemWidget)_adapter.itemWidget(previouslySelectedItem) : null;
-        if (itemWidget._item is _ignoreItemSelection && isMainMenu) {
-            _ignoreItemSelection = null;
+        // the item the reopen check deactivated the main menu for is ignored only when it is the next selection:
+        // a mark left over a selection of another item would close the menu on a later selection of it (#1318)
+        MenuItem ignoredItem = _ignoreItemSelection;
+        _ignoreItemSelection = null;
+        // itemWidget is null for index -1 (ListWidget doesn't pass it, a direct or overriding call can) or an item
+        // widget that isn't a MenuItemWidget (#1318)
+        if (itemWidget && itemWidget._item is ignoredItem && isMainMenu) {
             deactivate();
             return;
         }
@@ -814,7 +822,6 @@ class MenuWidgetBase : ListWidget {
                 // normal item
             }
         }
-        _selectionChangingInProgress = false;
     }
 
     protected void handleMenuItemClick(MenuItem item) {
@@ -1284,4 +1291,29 @@ unittest {
     scope(exit) destroy(event);
     assert(menu.onMouseEvent(event));
     assert(menu.focusRequests == 0 && menu.selectedItemIndex == -1);
+}
+
+// MenuWidgetBase.selectionChanged: no item widget for index -1; the reopen check of the main menu, which
+// deactivates it, leaves no selection change in progress; its mark applies only to the next selection (#1318)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    auto _ = useTestTheme();
+    MenuItem items = new MenuItem(null);
+    MenuItem file = new MenuItem(new Action(1, "File"d));
+    file.add(new Action(2, "Open"d));
+    items.add(file);
+    MenuItem edit = new MenuItem(new Action(3, "Edit"d));
+    edit.add(new Action(4, "Copy"d));
+    items.add(edit);
+    auto menu = new MainMenu(items);
+    scope(exit) destroy(menu);
+    menu.selectionChanged(-1, -1);
+    assert(!menu._selectionChangingInProgress);
+    menu._ignoreItemSelection = file;
+    menu.selectionChanged(0, -1);
+    assert(menu._ignoreItemSelection is null && !menu._selectionChangingInProgress);
+    // a selection of another item drops the mark
+    menu._ignoreItemSelection = file;
+    menu.selectionChanged(1, -1);
+    assert(menu._ignoreItemSelection is null && !menu._selectionChangingInProgress);
 }
