@@ -3005,13 +3005,94 @@ private {
     import std.ascii;
 }
 
+/// an arrow button of a SpinCtrl: remembers the modifiers of its press, for the Ctrl step (#1325)
+private class SpinButton : ImageButton {
+    ushort pressFlags;
+    this(string ID, string drawableId) {
+        super(ID, drawableId);
+        styleId = STYLE_SCROLLBAR_BUTTON;
+        focusable = false; // the focus stays in the editor, which takes the keys
+    }
+    override bool onMouseEvent(MouseEvent event) {
+        if (event.action == MouseAction.ButtonDown)
+            pressFlags = event.flags;
+        return super.onMouseEvent(event);
+    }
+}
+
+/**
+    The arrow buttons of a SpinCtrl, laid out in the box of its editor (#1325): stacked halves of its height, or side
+    by side in console builds, where a text row can't be split.
+ */
+private class SpinButtons : WidgetGroupDefaultDrawing {
+    private Widget _editor;
+    this(Widget editor, Widget up, Widget down) {
+        super("spinButtons");
+        _editor = editor;
+        addChild(up);
+        addChild(down);
+    }
+    override void measure(int parentWidth, int parentHeight) {
+        int w, h;
+        foreach (i; 0 .. childCount) {
+            Widget b = child(i);
+            b.measure(SIZE_UNSPECIFIED, SIZE_UNSPECIFIED);
+            static if (WIDGET_STYLE_CONSOLE) {
+                w += b.measuredWidth;
+                if (h < b.measuredHeight)
+                    h = b.measuredHeight;
+            } else {
+                if (w < b.measuredWidth)
+                    w = b.measuredWidth;
+            }
+        }
+        static if (!WIDGET_STYLE_CONSOLE) {
+            // the editor comes first in the SpinCtrl, so it is measured already
+            Rect em = _editor.margins;
+            h = _editor.measuredHeight - em.top - em.bottom;
+        }
+        measuredContent(parentWidth, parentHeight, w, h);
+    }
+    override void layout(Rect rc) {
+        _needLayout = false;
+        if (visibility == Visibility.Gone)
+            return;
+        _pos = rc;
+        applyMargins(rc);
+        applyPadding(rc);
+        // the vertical span of the editor's box (laid out before the buttons)
+        Rect box = _editor.pos;
+        Rect em = _editor.margins;
+        int top = box.top + em.top;
+        int bottom = box.bottom - em.bottom;
+        if (bottom <= top) {
+            top = rc.top;
+            bottom = rc.bottom;
+        }
+        static if (WIDGET_STYLE_CONSOLE) {
+            int middle = rc.left + child(0).measuredWidth;
+            child(0).layout(Rect(rc.left, top, middle, bottom));
+            child(1).layout(Rect(middle, top, rc.right, bottom));
+        } else {
+            int middle = top + (bottom - top) / 2;
+            child(0).layout(Rect(rc.left, top, rc.right, middle));
+            child(1).layout(Rect(rc.left, middle, rc.right, bottom));
+        }
+    }
+}
+
+/**
+    Integer input: an editor with up and down arrow buttons (#1325). Keys: Up/Down ±1 (with Ctrl ±10), PageUp/PageDown
+    ±10, Ctrl+Home/Ctrl+End the minimum/maximum (plain Home/End too when readOnly), Enter writes the value's text back;
+    the mouse wheel and the buttons step by 1, with Ctrl by 10.
+ */
 class SpinCtrl : HorizontalLayout {
 
     TextWidget label;
     int min, max;
 
     private EditLine linEdit;
-    private Button butUp, butDown;
+    private SpinButton butUp, butDown;
     /// the value of the last valid text: used while the text is empty or not a number (#1320)
     private int _lastValue;
 
@@ -3068,12 +3149,120 @@ class SpinCtrl : HorizontalLayout {
         assert(parseValue("-2147483648", int.min, int.max, 7) == int.min);
     }
 
+    /// the step of one key press, wheel step or button click: 10 with Ctrl, else 1 (#1325)
+    private static int stepFor(bool control) pure nothrow @safe @nogc {
+        return control ? 10 : 1;
+    }
+
+    /// value + steps, clamped to min..max; in long, so that it can't wrap near int.max or int.min
+    private static int steppedValue(int value, long steps, int min, int max) pure nothrow @safe @nogc {
+        long v = value + steps;
+        return v > max ? max : v < min ? min : cast(int)v;
+    }
+
+    /**
+        The value after a key press (#1325); handled is false for keys that don't change it. Up/Down ±1 (with Ctrl
+        ±10), PageUp/PageDown ±10, Ctrl+Home/Ctrl+End min/max; plain Home/End min/max only when the text can't be
+        edited (readOnly), otherwise they move the caret. Other modifier combinations aren't handled: they belong to
+        the editor (Shift+Home selects), parents and shortcuts (Ctrl+PageDown, Alt+Up).
+     */
+    private static int valueAfterKey(uint keyCode, uint flags, int value, int min, int max, bool readOnly,
+                                     out bool handled) pure nothrow @safe @nogc {
+        immutable uint modifiers = flags & (KeyFlag.Control | KeyFlag.Shift | KeyFlag.Alt | KeyFlag.Menu);
+        immutable bool none = modifiers == 0;
+        immutable bool control = modifiers == KeyFlag.Control; // Ctrl alone
+        handled = true;
+        switch (keyCode) {
+            case KeyCode.UP:
+                if (none || control)
+                    return steppedValue(value, stepFor(control), min, max);
+                break;
+            case KeyCode.DOWN:
+                if (none || control)
+                    return steppedValue(value, -stepFor(control), min, max);
+                break;
+            case KeyCode.PAGEUP:
+                if (none)
+                    return steppedValue(value, 10, min, max);
+                break;
+            case KeyCode.PAGEDOWN:
+                if (none)
+                    return steppedValue(value, -10, min, max);
+                break;
+            case KeyCode.HOME:
+                if (control || (none && readOnly))
+                    return min;
+                break;
+            case KeyCode.END:
+                if (control || (none && readOnly))
+                    return max;
+                break;
+            default:
+                break;
+        }
+        handled = false;
+        return value;
+    }
+
+    unittest {
+        bool handled;
+        assert(valueAfterKey(KeyCode.UP, 0, 5, 0, 100, false, handled) == 6 && handled);
+        assert(valueAfterKey(KeyCode.DOWN, 0, 5, 0, 100, false, handled) == 4 && handled);
+        assert(valueAfterKey(KeyCode.UP, KeyFlag.Control, 5, 0, 100, false, handled) == 15 && handled);
+        assert(valueAfterKey(KeyCode.DOWN, KeyFlag.Control, 5, 0, 100, false, handled) == 0 && handled); // clamped
+        assert(valueAfterKey(KeyCode.PAGEUP, 0, 5, 0, 100, false, handled) == 15 && handled);
+        assert(valueAfterKey(KeyCode.PAGEDOWN, 0, 50, 0, 100, false, handled) == 40 && handled);
+        assert(valueAfterKey(KeyCode.PAGEUP, 0, 95, 0, 100, false, handled) == 100 && handled);
+        assert(valueAfterKey(KeyCode.HOME, KeyFlag.Control, 50, -10, 100, false, handled) == -10 && handled);
+        assert(valueAfterKey(KeyCode.END, KeyFlag.Control, 50, -10, 100, false, handled) == 100 && handled);
+        // plain Home/End move the caret in an editable text, set the limits in a read-only one
+        assert(valueAfterKey(KeyCode.HOME, 0, 50, -10, 100, false, handled) == 50 && !handled);
+        assert(valueAfterKey(KeyCode.END, 0, 50, -10, 100, false, handled) == 50 && !handled);
+        assert(valueAfterKey(KeyCode.HOME, 0, 50, -10, 100, true, handled) == -10 && handled);
+        assert(valueAfterKey(KeyCode.END, 0, 50, -10, 100, true, handled) == 100 && handled);
+        assert(valueAfterKey(KeyCode.LEFT, 0, 50, 0, 100, false, handled) == 50 && !handled);
+        // other modifiers aren't handled
+        assert(valueAfterKey(KeyCode.UP, KeyFlag.Alt, 5, 0, 100, false, handled) == 5 && !handled);
+        assert(valueAfterKey(KeyCode.UP, KeyFlag.Control | KeyFlag.Shift, 5, 0, 100, false, handled) == 5 && !handled);
+        assert(valueAfterKey(KeyCode.PAGEDOWN, KeyFlag.Control, 50, 0, 100, false, handled) == 50 && !handled);
+        assert(valueAfterKey(KeyCode.PAGEUP, KeyFlag.Shift, 50, 0, 100, false, handled) == 50 && !handled);
+        assert(valueAfterKey(KeyCode.HOME, KeyFlag.Shift, 50, 0, 100, true, handled) == 50 && !handled);
+        assert(valueAfterKey(KeyCode.END, KeyFlag.Control | KeyFlag.Shift, 50, 0, 100, false, handled) == 50
+               && !handled);
+        // left and right Ctrl count as Ctrl
+        assert(valueAfterKey(KeyCode.UP, KeyFlag.LControl, 5, 0, 100, false, handled) == 15 && handled);
+        // no wrap near the int limits
+        assert(valueAfterKey(KeyCode.PAGEUP, 0, int.max - 3, int.min, int.max, false, handled) == int.max);
+        assert(valueAfterKey(KeyCode.PAGEDOWN, 0, int.min + 3, int.min, int.max, false, handled) == int.min);
+    }
+
+    /// steps the value (clamped), and always sets it: an out-of-range text gets the value's text even at a limit
+    private void stepBy(long steps) {
+        value = steppedValue(value, steps, min, max);
+    }
+
+    /// writes the value's text back if the text differs (an empty, invalid or out-of-range text; #1320): only then,
+    /// as setting the text drops the selection and moves the caret
+    private void normalizeText() {
+        dstring normalized = value.to!dstring;
+        if (linEdit.text != normalized)
+            linEdit.text = normalized;
+    }
+
     override @property bool enabled() { return linEdit.enabled; }
     alias enabled = Widget.enabled;
     @property void enabled(bool status) {
         linEdit.enabled = status;
         butUp.enabled = status;
         butDown.enabled = status;
+    }
+
+    /// true: the number can't be typed, but the buttons, the wheel and the keys still change it (#1325)
+    @property bool readOnly() { return linEdit.content.readOnly; }
+    /// ditto
+    @property SpinCtrl readOnly(bool value) {
+        linEdit.content.readOnly = value;
+        return this;
     }
 
     this(int min, int max, int initialVal = 0, dstring labelText = null){
@@ -3097,12 +3286,29 @@ class SpinCtrl : HorizontalLayout {
                 return caretPos.pos == 0 && !(text.length && text[0] == '-');
             }
             override bool onKeyEvent(KeyEvent event) {
+                if (event.action == KeyAction.KeyDown) {
+                    // the SpinCtrl's range and read-only state, not the constructor's or this editor's (#1325)
+                    bool handled;
+                    int newValue = valueAfterKey(event.keyCode, event.flags, value, this.outer.min, this.outer.max,
+                                                 this.outer.readOnly, handled);
+                    if (handled) {
+                        value = newValue;
+                        return true;
+                    }
+                    if (event.keyCode == KeyCode.RETURN) {
+                        // not handled: a dialog's default button still gets the key (#728)
+                        normalizeText();
+                        return false;
+                    }
+                }
                 if (( KeyAction.Text == event.action && event.text.length
                         && (event.text[0].isDigit || (event.text[0] == '-' && canInsertMinus())))
                     || event.keyCode == KeyCode.BACK
                     || event.keyCode == KeyCode.DEL
                     || event.keyCode == KeyCode.LEFT
                     || event.keyCode == KeyCode.RIGHT
+                    || event.keyCode == KeyCode.HOME
+                    || event.keyCode == KeyCode.END
                     || event.keyCode == KeyCode.TAB
                     ){
                         return super.onKeyEvent(event);
@@ -3112,15 +3318,8 @@ class SpinCtrl : HorizontalLayout {
 
             override bool onMouseEvent(MouseEvent event) {
                 if(enabled && event.action == MouseAction.Wheel){
-                    // a step per wheel step, an event may carry several (#1314), clamped to min..max; in long, so
-                    // that it can't wrap near int.max or int.min. The SpinCtrl's range, not the constructor's
-                    // (#1320); always set: an out-of-range text gets the value's text even at a limit
-                    long newValue = cast(long)value + event.wheelDelta;
-                    if (newValue > this.outer.max)
-                        newValue = this.outer.max;
-                    if (newValue < this.outer.min)
-                        newValue = this.outer.min;
-                    value = cast(int)newValue;
+                    // a step per wheel step, an event may carry several (#1314); with Ctrl 10 per step (#1325)
+                    stepBy(cast(long)event.wheelDelta * stepFor((event.flags & MouseFlag.Control) != 0));
                     return true;
                 }
                 return super.onMouseEvent(event);
@@ -3128,46 +3327,27 @@ class SpinCtrl : HorizontalLayout {
         };
 
         linEdit.addOnFocusChangeListener((w, focused){
-            // when the focus leaves: an empty, invalid or out-of-range text gets the value's text (the last valid
-            // value for empty or invalid text); only if it differs, as setting the text drops the selection and moves
-            // the caret (#1320)
-            if (!focused) {
-                dstring normalized = value.to!dstring;
-                if (linEdit.text != normalized)
-                    linEdit.text = normalized;
-            }
+            // when the focus leaves (#1320)
+            if (!focused)
+                normalizeText();
             return true;
         });
 
-        linEdit.minHeight = 35;
         value = initialVal;
         addChild(linEdit);
 
+        butUp = new SpinButton("butUp", ATTR_SCROLLBAR_BUTTON_UP);
+        butDown = new SpinButton("butDown", ATTR_SCROLLBAR_BUTTON_DOWN);
+        addChild(new SpinButtons(linEdit, butUp, butDown));
 
-        auto butContainer = new VerticalLayout();
-        butContainer.maxHeight = linEdit.minHeight;
-
-        butUp = new Button("butUp", "+"d);
-        butUp.margins(Rect(1.pointsToPixels, 1.pointsToPixels, 1.pointsToPixels, 1.pointsToPixels));
-
-        butDown = new Button("butDown", "-"d);
-        butDown.margins(Rect(1.pointsToPixels, 1.pointsToPixels, 1.pointsToPixels, 1.pointsToPixels));
-
-        butContainer.addChild(butUp);
-        butContainer.addChild(butDown);
-
-        addChild(butContainer);
-
-        // always set: an out-of-range text gets the value's text even at a limit (#1320)
+        // a step per click, with Ctrl 10 (#1325)
         butUp.click = delegate(Widget w) {
-            immutable val = value;
-            value = val < this.max ? val + 1 : val; // the SpinCtrl's range, not the constructor's (#1320)
+            stepBy(stepFor((butUp.pressFlags & MouseFlag.Control) != 0));
             return true;
         };
 
         butDown.click = delegate(Widget w) {
-            immutable val = value;
-            value = val > this.min ? val - 1 : val;
+            stepBy(-stepFor((butDown.pressFlags & MouseFlag.Control) != 0));
             return true;
         };
 
