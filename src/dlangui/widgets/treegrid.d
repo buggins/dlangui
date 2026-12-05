@@ -75,6 +75,29 @@ interface TreeGridCellAdapter {
 }
 
 /**
+    Draws cells of a `TreeGridWidget` outside the tree column with widgets, and handles clicks on cells (#1365):
+    checkboxes, icons, progress bars. Cells it returns no widget for are drawn as text. The grid owns it: implement it
+    in an object of its own, not in the `TreeGridCellAdapter` (not owned).
+*/
+interface TreeGridCellWidgetAdapter {
+    /// the widget that draws the cell of the row of `node` in column `col` (never the tree column), with `state`
+    /// (flags of `State`: Selected for the current cell, or its row with `rowSelect`; Focused when the grid has the
+    /// focus too); null to draw the cell as text. The grid measures it, lays it out in the cell and draws it; it is
+    /// reused for the next cell, gets no input, and the adapter owns it
+    Widget cellWidget(TreeNode node, int col, uint state);
+    /// the height the widget cells of the row of `node` need; the row is as high as this and the tree adapter's row
+    /// (one value per row: the rows are not measured cell by cell)
+    int rowHeight(TreeNode node);
+    /// a click (left button down) on the cell of the row of `node` in column `col` (never the tree column), laid
+    /// out at `cell`, at (`x`, `y`) (window coordinates), and Space on the current cell (at its center); the cell is
+    /// selected first. Return true if handled (the grid redraws), false for the grid's handling (selection, double
+    /// click activation)
+    bool onCellClick(TreeNode node, int col, Rect cell, int x, int y);
+    /// theme, language or DPI changed: the widgets are updated, measured heights dropped
+    void onThemeChanged();
+}
+
+/**
     A tree item with the cells of its row in a `TreeGridWidget`, by column index; the cell of the tree column is not
     used (the column shows the item). Changing cells through `cells` or `setCell` redraws the row.
 */
@@ -141,17 +164,19 @@ class TreeGridItem : TreeItem {
     - The tree column (`treeColumn`, default 0) is drawn by `treeAdapter` (default `TreeItemsAdapter`); its width
       follows the widest row whenever that changes (a column resized with the mouse keeps its width until then).
     - Other columns: `TreeGridCellAdapter` (`cellAdapter`), else the cells of `TreeGridItem`s. Their widths are set
-      by the application (`setColWidth`, `autoFitColumnWidths`: measures every row).
+      by the application (`setColWidth`, `autoFitColumnWidths`: measures every row). Cells can be drawn by widgets
+      and handle clicks: `cellWidgetAdapter` (#1365).
     - Selection: a current cell; a click selects the clicked cell, and its row's item becomes the tree's selected
       item. A selection made through the tree (`items.selectItem`, `selectItem`) moves the current cell to the item's
       row and scrolls to it. `rowSelect` highlights the whole row. No multiple selection.
     - Mouse: a click on an expander toggles the row; a double click toggles a row with children, else activates
       the item (`selectionChange` with `activated`) and the cell (`cellActivated`); a right click shows `popupMenu`'s
       menu for the item, else the grid's `cellPopupMenu`.
-    - Keys: Enter and Space as a double click. Left collapses an expanded row and Right expands a collapsed one, in
+    - Keys: Enter and Space as a double click (Space on a cell handled by `cellWidgetAdapter.onCellClick` is that
+      click). Left collapses an expanded row and Right expands a collapsed one, in
       the tree column or with `rowSelect`; else they move between cells (with `rowSelect`: Left goes to the parent
       row, as in a tree).
-    - Row heights are the heights the tree adapter measures.
+    - Row heights are the heights the tree adapter measures, or `cellWidgetAdapter.rowHeight` if higher.
 */
 class TreeGridWidget : StringGridWidgetBase, OnTreeContentChangeListener, OnTreeStateChangeListener,
         OnTreeSelectionChangeListener, OnTreeExpandedStateListener, OnTreeItemChangeListener,
@@ -170,6 +195,7 @@ class TreeGridWidget : StringGridWidgetBase, OnTreeContentChangeListener, OnTree
     protected TreeAdapter _treeAdapter; // owned; change it only through treeAdapter: the rows controller keeps it too
     protected TreeRowsController _rowsController;
     protected TreeGridCellAdapter _cellAdapter;
+    protected TreeGridCellWidgetAdapter _cellWidgetAdapter; // owned
     protected int _treeColumn;
     protected UIString[] _colTitles;
     protected bool _rowsDirty = true; // the tree changed since the grid's rows were set from the row map
@@ -205,6 +231,10 @@ class TreeGridWidget : StringGridWidgetBase, OnTreeContentChangeListener, OnTree
     ~this() {
         if (inGCFinalizer()) return; // finalized by the GC: a leak, touch nothing (#975)
         _rowsController = null;
+        if (_cellWidgetAdapter) {
+            destroy(cast(Object)_cellWidgetAdapter);
+            _cellWidgetAdapter = null;
+        }
         if (_treeAdapter) {
             destroy(_treeAdapter);
             _treeAdapter = null;
@@ -243,6 +273,24 @@ class TreeGridWidget : StringGridWidgetBase, OnTreeContentChangeListener, OnTree
     @property TreeGridWidget cellAdapter(TreeGridCellAdapter adapter) {
         _cellAdapter = adapter;
         invalidate();
+        return this;
+    }
+
+    /// the adapter that draws cells outside the tree column with widgets and handles clicks on them (#1365), null
+    /// (default) for text cells only
+    @property TreeGridCellWidgetAdapter cellWidgetAdapter() { return _cellWidgetAdapter; }
+    /// set the adapter that draws cells with widgets; the grid owns it (the old one is destroyed): it must not be the
+    /// object set as `cellAdapter` (not owned); null for text cells only
+    @property TreeGridWidget cellWidgetAdapter(TreeGridCellWidgetAdapter adapter) {
+        if (adapter is _cellWidgetAdapter)
+            return this;
+        TreeGridCellWidgetAdapter old = _cellWidgetAdapter;
+        _cellWidgetAdapter = adapter;
+        if (old)
+            destroy(cast(Object)old);
+        _rowsController.onThemeChanged(); // the rows are measured again: their heights
+        _rowsDirty = true;
+        requestLayout();
         return this;
     }
 
@@ -287,9 +335,12 @@ class TreeGridWidget : StringGridWidgetBase, OnTreeContentChangeListener, OnTree
         showItem(cast(void*)item);
     }
 
-    /// the size of a row: the tree adapter's
+    /// the size of a row: the tree adapter's, as high as the widget cells need
     protected Point measureRow(TreeNode node, int depth) {
-        return _treeAdapter.rowSize(node, depth);
+        Point sz = _treeAdapter.rowSize(node, depth);
+        if (_cellWidgetAdapter)
+            sz.y = max(sz.y, _cellWidgetAdapter.rowHeight(node));
+        return sz;
     }
 
     /// apply the tree's changes to the rows: their count, heights, the tree column width and the selected row
@@ -363,6 +414,8 @@ class TreeGridWidget : StringGridWidgetBase, OnTreeContentChangeListener, OnTree
         super.onThemeChanged();
         _changedTextColor = style.customColor("grid_cell_text_color_changed", 0xC00000);
         if (_rowsController) { // null while the base class constructor runs
+            if (_cellWidgetAdapter)
+                _cellWidgetAdapter.onThemeChanged();
             _rowsController.onThemeChanged();
             _treeColumnContentWidth = -1;
             _rowsDirty = true;
@@ -447,6 +500,12 @@ class TreeGridWidget : StringGridWidgetBase, OnTreeContentChangeListener, OnTree
             TreeRowMap map = _rowsController.rowMap;
             return Point(map.maxRowWidth, y < map.rowCount ? map.height(y) : 0);
         }
+        if (y >= 0 && !(_customCellAdapter && _customCellAdapter.isCustomCell(x, y))) { // drawn by the custom adapter
+            if (Widget w = cellWidgetAt(x, y, 0)) {
+                w.measure(SIZE_UNSPECIFIED, SIZE_UNSPECIFIED);
+                return Point(w.measuredWidth, w.measuredHeight);
+            }
+        }
         return super.measureCell(x, y);
     }
 
@@ -464,6 +523,12 @@ class TreeGridWidget : StringGridWidgetBase, OnTreeContentChangeListener, OnTree
             w.onDraw(buf);
             return;
         }
+        if (Widget w = cellWidgetAt(col, row, cellState(col, row))) {
+            w.measure(rc.width, rc.height);
+            w.layout(rc);
+            w.onDraw(buf);
+            return;
+        }
         TreeGridCell cell = cellOf(node, col);
         dstring txt = cell.text;
         if (!txt.length)
@@ -472,6 +537,37 @@ class TreeGridWidget : StringGridWidgetBase, OnTreeContentChangeListener, OnTree
         FontRef fnt = font;
         applyTextAlign(rc, fnt.textSize(txt), Align.Left, Align.VCenter, fnt.get);
         fnt.drawText(buf, rc.left, rc.top, txt, (cell.flags & GridCellFlag.Changed) ? _changedTextColor : textColor);
+    }
+
+    // the widget of a cell outside the tree column (`row` without the header rows), null for a text cell
+    protected Widget cellWidgetAt(int col, int row, uint state) {
+        if (!_cellWidgetAdapter || col == _treeColumn || col < 0 || col >= cols)
+            return null;
+        TreeNode node = nodeAt(row);
+        return node ? _cellWidgetAdapter.cellWidget(node, col, state) : null;
+    }
+
+    /// the state a cell's widget is drawn with: Selected for the current cell (its row with `rowSelect`), Focused
+    /// when the grid has the focus too
+    protected uint cellState(int col, int row) {
+        uint s = 0;
+        if (row == this.row && (_rowSelect || col == this.col)) {
+            s |= State.Selected;
+            if (focused)
+                s |= State.Focused;
+        }
+        return s;
+    }
+
+    // a click on a cell outside the tree column for the cell widget adapter: true if handled (then redrawn)
+    protected bool cellClick(int col, int row, Rect rc, int x, int y) {
+        if (!_cellWidgetAdapter || col == _treeColumn || col < 0 || col >= cols)
+            return false;
+        TreeNode node = nodeAt(row);
+        if (!node || !_cellWidgetAdapter.onCellClick(node, col, rc, x, y))
+            return false;
+        invalidate();
+        return true;
     }
 
     // the item of the current cell's row, null if none
@@ -527,8 +623,41 @@ class TreeGridWidget : StringGridWidgetBase, OnTreeContentChangeListener, OnTree
                     return true;
                 }
             }
+            if (_cellWidgetAdapter && pointToCell(event.x - _clientRect.left, event.y - _clientRect.top, c, r, rc)
+                    && c >= _headerCols && r >= _headerRows && c - _headerCols != _treeColumn) {
+                // the cell is selected first (not scrolled yet: the click and the rectangle stay on it), then gets
+                // the click; a handled click starts no double click activation
+                if (canFocus && !focused)
+                    setFocus();
+                selectCell(c, r, false);
+                rc.moveBy(_clientRect.left, _clientRect.top);
+                if (cellClick(c - _headerCols, r - _headerRows, rc, event.x, event.y)) {
+                    makeCellVisible(c, r);
+                    return true;
+                }
+                // the grid's handling, at the same position: then scrolled into view
+                bool res = super.onMouseEvent(event);
+                if (_col == c && _row == r)
+                    makeCellVisible(c, r);
+                return res;
+            }
         }
         return super.onMouseEvent(event);
+    }
+
+    override bool onKeyEvent(KeyEvent event) {
+        // Space on a cell the cell widget adapter handles: a click at its center
+        if (event.action == KeyAction.KeyDown && event.keyCode == KeyCode.SPACE && !event.hasModifiers
+                && _cellWidgetAdapter) {
+            updateRows(); // may move the current row
+            if (_row < _headerRows || _row >= _rows || _col < _headerCols || _col >= _cols)
+                return super.onKeyEvent(event);
+            Rect rc = cellRect(_col, _row);
+            rc.moveBy(_clientRect.left, _clientRect.top);
+            if (cellClick(_col - _headerCols, _row - _headerRows, rc, (rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2))
+                return true;
+        }
+        return super.onKeyEvent(event);
     }
 
     override protected bool handleAction(const Action a) {
@@ -633,24 +762,15 @@ class TreeGridWidget : StringGridWidgetBase, OnTreeContentChangeListener, OnTree
     mixin(generatePropertySettersMethodOverride("setIntProperty", "int", "treeColumn"));
 }
 
-// the rows follow the tree (expand, collapse, lazy children, removed items), the cells come from the items or an
-// adapter, the selection follows in both directions, keys and expander clicks toggle rows (#307)
-unittest {
-    import dlangui.widgets.styles : useTestTheme;
-    import dlangui.widgets.tree : TreeTestFonts, TreeTestAdapter;
-    if (FontManager.instance !is null)
-        return; // the test needs its own font manager
-    FontManager.instance = new TreeTestFonts.TestFontManager;
-    scope(exit) FontManager.instance = null;
-    auto _ = useTestTheme();
-
-    static class TestGrid : TreeGridWidget {
+version (unittest) {
+    // a tree grid without scrollbars (they load images), with helpers for the tests
+    private class TestGrid : TreeGridWidget {
         this() { super("tree_grid", ScrollBarMode.Invisible, ScrollBarMode.Invisible); } // scrollbars load images
         @property Rect client() { return _clientRect; }
         // the height of the column header row, as measured from the titles
         int headerHeight() { return measureRowHeight(0) + (WIDGET_STYLE_CONSOLE ? 0 : scaledPixels(2)); }
         // no measure(): scrollbars load their images there, and unittests have no image cache
-        void relayout() { layout(Rect(0, 0, 400, 300)); }
+        void relayout(int height = 300) { layout(Rect(0, 0, 400, height)); }
         string[] ids() {
             string[] res;
             foreach (i; 0 .. rows)
@@ -673,6 +793,19 @@ unittest {
             onMouseEvent(new MouseEvent(MouseAction.ButtonUp, MouseButton.Left, 0, cast(short)p.x, cast(short)p.y));
         }
     }
+}
+
+// the rows follow the tree (expand, collapse, lazy children, removed items), the cells come from the items or an
+// adapter, the selection follows in both directions, keys and expander clicks toggle rows (#307)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    import dlangui.widgets.tree : TreeTestFonts, TreeTestAdapter;
+    if (FontManager.instance !is null)
+        return; // the test needs its own font manager
+    FontManager.instance = new TreeTestFonts.TestFontManager;
+    scope(exit) FontManager.instance = null;
+    auto _ = useTestTheme();
+
     static class RecordingAdapter : TreeTestAdapter {
         string[] drawn;
         override Widget rowWidget(TreeNode node, int depth, uint state) {
@@ -873,4 +1006,186 @@ unittest {
     adapter.drawn = null;
     grid.onDraw(buf);
     assert(adapter.drawn == ["a", "a1", "a2", "a3"]);
+}
+
+// cells drawn by widgets; clicks and Space on them go to the adapter; rows as high as the widget cells need (#1365)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    import dlangui.widgets.tree : TreeTestFonts, TreeTestAdapter;
+    import dlangui.widgets.controls : TextWidget;
+    if (FontManager.instance !is null)
+        return; // the test needs its own font manager
+    FontManager.instance = new TreeTestFonts.TestFontManager;
+    scope(exit) FontManager.instance = null;
+    auto _ = useTestTheme();
+
+    // a "checkbox" column 0: a text widget showing [x] or [ ], toggled by clicks
+    static class CheckCells : TreeGridCellWidgetAdapter {
+        static int destroyed;
+        TextWidget box;
+        bool[string] checked;
+        string[] clicks;
+        uint[string] drawnStates; // the last state each row's cell was drawn with
+        int themeChanges;
+        this() { box = new TextWidget(null, ""d); box.minWidth(33); } // a width text cells don't get
+        ~this() {
+            if (inGCFinalizer()) return;
+            destroy(box);
+            destroyed++;
+        }
+        Widget cellWidget(TreeNode node, int col, uint state) {
+            assert(col >= 0 && col < 3 && col != 1, "a column outside the grid or the tree column");
+            if (col != 0)
+                return null;
+            string id = (cast(TreeItem)node).id;
+            drawnStates[id] = state;
+            box.text = checked.get(id, false) ? "[x]"d : "[ ]"d;
+            return box;
+        }
+        int rowHeight(TreeNode node) { return (cast(TreeItem)node).id == "a1" ? 40 : 0; }
+        bool onCellClick(TreeNode node, int col, Rect cell, int x, int y) {
+            assert(col != 1, "a click in the tree column");
+            if (col != 0)
+                return false;
+            assert(cell.isPointInside(x, y));
+            string id = (cast(TreeItem)node).id;
+            clicks ~= id;
+            checked[id] = !checked.get(id, false);
+            return true;
+        }
+        void onThemeChanged() { themeChanges++; }
+    }
+    auto grid = new TestGrid;
+    scope(exit) destroy(grid);
+    grid.treeAdapter = new TreeTestAdapter;
+    grid.cols = 3;
+    grid.treeColumn = 1;
+    auto a = new TreeGridItem("a", "A"d, [""d, ""d, "1"d]);
+    grid.items.addChild(a);
+    a.newGridChild("a1", "A1"d, [""d, ""d, "2"d]);
+    a.newGridChild("a2", "A2"d, [""d, ""d, "3"d]);
+    auto b = new TreeGridItem("b", "B"d, [""d, ""d, "4"d]);
+    grid.items.addChild(b);
+    string activatedId;
+    grid.selectionChange = delegate(TreeItems source, TreeItem item, bool activated) {
+        if (activated)
+            activatedId = item.id;
+    };
+    grid.relayout();
+    int treeRowHeight = grid.rowMap.height(1);
+    auto cells = new CheckCells;
+    grid.cellWidgetAdapter = cells;
+    grid.relayout();
+    assert(grid.ids == ["a", "a1", "a2", "b"]);
+    // the row of a1 is as high as its widget cells need; the others keep the tree adapter's height
+    assert(treeRowHeight < 40 && grid.rowHeight(grid.headerRows + 1) == 40 && grid.rowMap.height(1) == 40);
+    assert(grid.rowHeight(grid.headerRows + 2) == treeRowHeight);
+    // widget cells are measured with their widget, text cells as text
+    cells.cellWidget(b, 0, 0);
+    cells.box.measure(SIZE_UNSPECIFIED, SIZE_UNSPECIFIED);
+    assert(cells.box.measuredWidth >= 33 && grid.measureCell(0, 3) == Point(cells.box.measuredWidth, cells.box.measuredHeight));
+    assert(grid.measureCell(2, 3).x < 33);
+
+    // a click on a widget cell selects it, then the adapter handles it: no activation
+    Point center(int col, int row) {
+        Rect rc = grid.cellRect(col, grid.headerRows + row);
+        return Point(grid.client.left + (rc.left + rc.right) / 2, grid.client.top + (rc.top + rc.bottom) / 2);
+    }
+    grid.click(center(0, 3));
+    assert(cells.clicks == ["b"] && cells.checked["b"] && grid.items.selectedItem is b && grid.col == 0);
+    assert(activatedId is null);
+    // a cell the adapter doesn't handle: the grid's selection
+    grid.click(center(2, 0));
+    assert(cells.clicks == ["b"] && grid.items.selectedItem is a && grid.col == 2);
+    // Space: a click on the current cell if the adapter handles it, else activation (a: toggled)
+    grid.key(KeyCode.SPACE);
+    assert(cells.clicks == ["b"] && !a.expanded);
+    a.expand();
+    grid.relayout();
+    grid.selectCell(0, grid.headerRows + 2); // a2
+    grid.key(KeyCode.SPACE);
+    assert(cells.clicks == ["b", "a2"] && cells.checked["a2"] && activatedId is null);
+    // Space in the tree column: never the adapter's (a2: a leaf, activated)
+    grid.selectCell(1, grid.headerRows + 2);
+    grid.key(KeyCode.SPACE);
+    assert(cells.clicks == ["b", "a2"] && activatedId == "a2");
+    activatedId = null;
+    grid.selectCell(0, grid.headerRows + 2);
+    // Enter activates, also on a widget cell
+    grid.key(KeyCode.RETURN);
+    assert(cells.clicks == ["b", "a2"] && activatedId == "a2");
+
+    // columns outside the grid are never the adapter's (it asserts)
+    grid.measureCell(-1, 0);
+    grid.measureCell(3, 0);
+    // a custom cell adapter draws and measures its cells before the widget adapter
+    static class Custom : CustomGridCellAdapter {
+        bool isCustomCell(int col, int row) { return col == 0 && row == 0; }
+        Point measureCell(int col, int row) { return Point(77, 5); }
+        void drawCell(DrawBuf buf, Rect rc, int col, int row) {}
+    }
+    auto custom = new Custom;
+    grid.customCellAdapter = custom;
+    assert(grid.measureCell(0, 0) == Point(77, 5) && grid.measureCell(0, 3) != Point(77, 5));
+    grid.customCellAdapter = null;
+    // a click on a partly visible row: the clicked cell, scrolled fully into view after the adapter's or the grid's
+    // handling (a cell the adapter doesn't handle)
+    {
+        Rect rcA2 = grid.cellRect(2, grid.headerRows + 2);
+        int bottomPadding = 300 - grid.client.bottom;
+        scope(exit)
+            grid.relayout();
+        grid.selectCell(2, grid.headerRows); // the layout keeps the current cell in view
+        grid.scrollTo(0, 0);
+        grid.relayout(grid.client.top + rcA2.top + rcA2.height / 2 + bottomPadding); // a2: half visible
+        bool a2FullyVisible() { return grid.cellRect(2, grid.headerRows + 2).bottom <= grid.client.height; }
+        assert(!a2FullyVisible());
+        grid.click(Point(grid.client.left + rcA2.left + 5, grid.client.bottom - 2));
+        assert(grid.items.selectedItem.id == "a2" && a2FullyVisible());
+        grid.selectCell(2, grid.headerRows);
+        grid.scrollTo(0, 0);
+        assert(!a2FullyVisible());
+        grid.click(Point(grid.client.left + 5, grid.client.bottom - 2)); // its widget cell
+        assert(cells.clicks[$ - 1] == "a2" && grid.items.selectedItem.id == "a2" && a2FullyVisible());
+        cells.checked["a2"] = !cells.checked["a2"]; // as it was
+        cells.clicks.length--;
+    }
+
+    // drawing: the current cell's widget is drawn Selected, the others without state
+    auto buf = new ColorDrawBuf(400, 300);
+    scope(exit) destroy(buf);
+    cells.drawnStates = null;
+    grid.onDraw(buf);
+    assert(cells.drawnStates.length == 4 && (cells.drawnStates["a2"] & State.Selected));
+    assert(cells.drawnStates["a"] == 0 && cells.drawnStates["b"] == 0);
+    grid.rowSelect = true;
+    grid.selectCell(2, grid.headerRows + 3); // b: a text cell, but the whole row is selected
+    cells.drawnStates = null;
+    grid.onDraw(buf);
+    assert((cells.drawnStates["b"] & State.Selected) && cells.drawnStates["a2"] == 0);
+    grid.rowSelect = false;
+
+    // Space after the rows changed: the current row is taken after they are updated (b removed: the selection moved
+    // to another item, which gets the click)
+    grid.selectCell(0, grid.headerRows + 3);
+    grid.items.removeChild(b);
+    size_t clickCount = cells.clicks.length;
+    grid.key(KeyCode.SPACE);
+    TreeItem sel = grid.items.selectedItem;
+    assert(sel && sel.id != "b" && cells.clicks.length == clickCount + 1 && cells.clicks[$ - 1] == sel.id);
+    cells.checked[sel.id] = !cells.checked[sel.id]; // as it was
+    cells.clicks.length--;
+    b = new TreeGridItem("b", "B"d, [""d, ""d, "4"d]);
+    grid.items.addChild(b);
+    grid.relayout();
+
+    // theme changes reach the adapter; replacing it destroys it, and the rows are measured again
+    grid.onThemeChanged();
+    assert(cells.themeChanges == 1);
+    grid.cellWidgetAdapter = null;
+    assert(CheckCells.destroyed == 1);
+    grid.relayout();
+    assert(grid.rowHeight(grid.headerRows + 1) == treeRowHeight);
+    grid.click(center(0, 3)); // text cells again: the grid's selection
+    assert(grid.items.selectedItem is b);
 }

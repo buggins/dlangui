@@ -67,6 +67,7 @@ public {
     import dlangui.core.i18n;
     import dlangui.core.files;
     import dlangui.core.stdaction;
+    import dlangui.core.treerows; // TreeNode, for tree and tree grid adapters
     import dlangui.graphics.images;
     import dlangui.graphics.colors;
     import dlangui.graphics.fonts;

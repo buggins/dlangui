@@ -96,8 +96,8 @@ class TreeExample : HorizontalLayout
 
         tree.items.selectItem(tree.items.child(0));
     }
-    /// a tree grid (#307): the variables of a debugger, with the tree in the second column; "Step" changes some
-    /// values and marks them as changed
+    /// a tree grid (#307): the variables of a debugger, with checkboxes in the first column (#1365) and the tree in the
+    /// second; "Step" changes some values and marks them as changed
     static Widget createTreeGrid() {
         VerticalLayout panel = new VerticalLayout();
         panel.layoutWidth(FILL_PARENT).layoutHeight(FILL_PARENT);
@@ -105,39 +105,40 @@ class TreeExample : HorizontalLayout
         grid.layoutWidth(FILL_PARENT).layoutHeight(FILL_PARENT);
         grid.cols = 4;
         grid.treeColumn = 1;
-        grid.setColTitle(0, "Kind"d).setColTitle(1, "Name"d).setColTitle(2, "Type"d).setColTitle(3, "Value"d);
+        grid.setColTitle(0, "Watch"d).setColTitle(1, "Name"d).setColTitle(2, "Type"d).setColTitle(3, "Value"d);
+        grid.cellWidgetAdapter = new WatchColumn(); // the grid owns it
         // widths in pixels at 100% (the grid follows DPI changes), or in console cells
         int width(int px, int cells) { return WIDGET_STYLE_CONSOLE ? cells : scaledPixels(px); }
-        grid.setColWidth(0, width(60, 6));
+        grid.setColWidth(0, width(60, 7));
         grid.setColWidth(2, width(90, 11));
         grid.setColWidth(3, width(120, 14));
 
-        TreeGridItem variable(TreeItem parent, string id, dstring kind, dstring name, dstring type, dstring value) {
-            auto item = new TreeGridItem(id, name, [kind, ""d, type, value]);
+        TreeGridItem variable(TreeItem parent, string id, dstring name, dstring type, dstring value) {
+            auto item = new TreeGridItem(id, name, [""d, ""d, type, value]);
             parent.addChild(item);
             return item;
         }
         TreeItem root = grid.items;
-        TreeGridItem counter = variable(root, "counter", "local"d, "counter"d, "int"d, "0"d);
-        TreeGridItem p = variable(root, "p", "local"d, "p"d, "Point"d, "{x: 1, y: 2}"d);
-        TreeGridItem px = variable(p, "p.x", "field"d, "x"d, "int"d, "1"d);
-        variable(p, "p.y", "field"d, "y"d, "int"d, "2"d);
-        TreeGridItem r = variable(root, "r", "local"d, "r"d, "Rect"d, "{...}"d);
+        TreeGridItem counter = variable(root, "counter", "counter"d, "int"d, "0"d);
+        TreeGridItem p = variable(root, "p", "p"d, "Point"d, "{x: 1, y: 2}"d);
+        TreeGridItem px = variable(p, "p.x", "x"d, "int"d, "1"d);
+        variable(p, "p.y", "y"d, "int"d, "2"d);
+        TreeGridItem r = variable(root, "r", "r"d, "Rect"d, "{...}"d);
         foreach (corner; ["topLeft", "bottomRight"]) {
-            TreeGridItem c = variable(r, "r." ~ corner, "field"d, toUTF32(corner), "Point"d, "{x: 0, y: 0}"d);
-            variable(c, "r." ~ corner ~ ".x", "field"d, "x"d, "int"d, "0"d);
-            variable(c, "r." ~ corner ~ ".y", "field"d, "y"d, "int"d, "0"d);
+            TreeGridItem c = variable(r, "r." ~ corner, toUTF32(corner), "Point"d, "{x: 0, y: 0}"d);
+            variable(c, "r." ~ corner ~ ".x", "x"d, "int"d, "0"d);
+            variable(c, "r." ~ corner ~ ".y", "y"d, "int"d, "0"d);
         }
-        TreeGridItem name = variable(root, "name", "param"d, "name"d, "string"d, "\"hello\""d);
+        TreeGridItem name = variable(root, "name", "name"d, "string"d, "\"hello\""d);
         // 10,000 elements, created when first expanded (lazy children)
-        TreeGridItem values = variable(root, "values", "local"d, "values"d, "int[10000]"d, "[...]"d);
+        TreeGridItem values = variable(root, "values", "values"d, "int[10000]"d, "[...]"d);
         values.lazyChildren = true;
         grid.childrenNeeded = delegate(TreeItems source, TreeItem item) {
             import std.conv : to;
             if (item !is values)
                 return;
             foreach (i; 0 .. 10_000)
-                variable(item, "values." ~ to!string(i), "elem"d, "[" ~ to!dstring(i) ~ "]", "int"d, to!dstring(i * i));
+                variable(item, "values." ~ to!string(i), "[" ~ to!dstring(i) ~ "]", "int"d, to!dstring(i * i));
         };
 
         TextWidget selected = new TextWidget(null, "Selected: none"d);
@@ -167,5 +168,56 @@ class TreeExample : HorizontalLayout
         panel.addChild(bar);
         panel.addChild(grid);
         return panel;
+    }
+}
+
+/// the "Watch" column of the tree grid example: a checkbox per row, drawn by one reused CheckBox; its state is kept
+/// in the item's `intParam` (#1365)
+class WatchColumn : TreeGridCellWidgetAdapter {
+    protected CheckBox _box;
+    protected int _height = -1; // the checkbox height, measured once per theme
+
+    ~this() {
+        if (inGCFinalizer()) return;
+        if (_box)
+            destroy(_box);
+    }
+
+    protected CheckBox box() {
+        if (!_box)
+            _box = new CheckBox(null, ""d);
+        return _box;
+    }
+
+    Widget cellWidget(TreeNode node, int col, uint state) {
+        TreeItem item = cast(TreeItem)node;
+        if (col != 0 || !item)
+            return null;
+        box.checked = item.intParam != 0;
+        // drawn as the grid's current cell (or row) when it is
+        box.state = (box.state & ~(State.Selected | State.Focused)) | (state & (State.Selected | State.Focused));
+        return box;
+    }
+
+    int rowHeight(TreeNode node) {
+        if (_height < 0) {
+            box.measure(SIZE_UNSPECIFIED, SIZE_UNSPECIFIED);
+            _height = box.measuredHeight;
+        }
+        return _height;
+    }
+
+    bool onCellClick(TreeNode node, int col, Rect cell, int x, int y) {
+        TreeItem item = cast(TreeItem)node;
+        if (col != 0 || !item)
+            return false;
+        item.intParam = item.intParam ? 0 : 1;
+        return true; // the grid redraws
+    }
+
+    void onThemeChanged() {
+        _height = -1;
+        if (_box)
+            _box.onThemeChanged();
     }
 }
