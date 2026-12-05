@@ -44,15 +44,23 @@ The map doesn't watch the tree. After a change, call:
   is not a row is skipped); `TreeItem.expand()` also expands the parents: each one it changed;
 - `update(nodes)` for many changed nodes at once (`expandAll()`, `collapseAll()`): only the outermost are updated;
 - `updateWidth(node)` after a change of a node's width (text, icon);
-- `rebuild()` when the changed nodes are not known.
+- `rebuild()` when the changed nodes are not known; `rebuild(true)` keeps the widths of the rows that stay at the
+  same depth (a node changed while it was not in the tree keeps its old width when it is added again before the
+  next update: update its width then).
 
-With `TreeItems`, `expandListener` gets the item of a toggle and each item `expandAll()`/`collapseAll()` changed, but
-`TreeItem.expand()`/`collapse()` and adding or removing children notify without the item. `expandListener` holds a
-single delegate, which a `TreeWidget` uses: don't assign it for a tree shown in one.
+With `TreeItems`, `rowsChangeListener` gets each item that was expanded or collapsed (#1350); adding or removing
+children notifies `contentListener`, without the item. The listeners hold a single delegate, which a `TreeWidget`
+uses: don't assign them for a tree shown in one.
 */
 class TreeRowMap {
     private static struct Row {
         TreeNode node;
+        void* key; // nodeKey(node), computed while the node is alive
+        int depth;
+        int width;
+    }
+
+    private static struct KnownWidth {
         int depth;
         int width;
     }
@@ -104,26 +112,49 @@ class TreeRowMap {
 
     /// row of a node, -1 when the node is not a row
     ptrdiff_t rowOf(TreeNode node) {
-        if (node is null)
+        return node is null ? -1 : rowOfKey(nodeKey(node));
+    }
+
+    /// row of the node with a key from `nodeKey()`, -1 when it is not a row; the node may have been destroyed since
+    ptrdiff_t rowOfKey(void* key) {
+        if (key is null)
             return -1;
         if (!_indexValid) {
             foreach (i, ref r; _rows)
-                _index[key(r.node)] = i;
+                _index[r.key] = i;
             _indexValid = true;
         }
-        if (auto p = key(node) in _index)
+        if (auto p = key in _index)
             return *p;
         return -1;
     }
 
-    /// creates all rows again
-    void rebuild() {
+    /**
+    The identity of a node, as the rows keep it: the address of its object, the same through any interface or class
+    reference (a node class may define opEquals/toHash). Compute it from a live node: comparing it later is safe even
+    after the node was destroyed.
+    */
+    static void* nodeKey(TreeNode node) {
+        return cast(void*)cast(Object)node;
+    }
+
+    /**
+    Creates all rows again. With `keepWidths`, a node that was a row at the same depth keeps its width and only the
+    other rows are measured (#1350): for changes of children, when the other rows didn't change. Nodes of the old
+    rows are not dereferenced: they may have been destroyed (`TreeItem.clear()`).
+    */
+    void rebuild(bool keepWidths = false) {
+        // the old rows (scanned by the GC) keep the old nodes alive: no new node has the address of an old one
+        KnownWidth[void*] oldWidths;
+        if (keepWidths)
+            foreach (ref r; _rows)
+                oldWidths[r.key] = KnownWidth(r.depth, r.width);
         _rows = null;
         _widthCounts.clear();
         _maxRowWidth = 0;
         invalidateIndex();
         if (_root && _root.expanded)
-            appendChildRows(_root, 0, _rows);
+            appendChildRows(_root, 0, _rows, keepWidths ? oldWidths : null);
         foreach (ref r; _rows)
             addWidth(r.width);
     }
@@ -158,7 +189,7 @@ class TreeRowMap {
             addWidth(row.width);
         replaceRows(start, end, _newRows);
         foreach (ref row; _newRows)
-            row.node = null; // the buffer doesn't keep nodes alive
+            row = Row.init; // the buffer doesn't keep nodes alive
         invalidateIndex();
     }
 
@@ -171,13 +202,13 @@ class TreeRowMap {
         bool[void*] listed;
         foreach (n; nodes)
             if (n)
-                listed[key(n)] = true;
+                listed[nodeKey(n)] = true;
         foreach (n; nodes) {
             if (n is null)
                 continue;
             bool inner = false;
             for (TreeNode p = n.parentNode; p && !inner; p = p.parentNode)
-                inner = (key(p) in listed) !is null;
+                inner = (nodeKey(p) in listed) !is null;
             if (!inner)
                 update(n);
         }
@@ -185,7 +216,7 @@ class TreeRowMap {
 
     /// measures a row again after its node's width changed (text, icon); skipped for a node that is not a row
     void updateWidth(TreeNode node) {
-        ptrdiff_t r = findRow(node);
+        ptrdiff_t r = rowOf(node); // builds the index: the rows don't change, so it serves the next calls too
         if (r < 0)
             return;
         removeWidth(_rows[r].width);
@@ -209,18 +240,15 @@ class TreeRowMap {
         _indexValid = false;
     }
 
-    private static void* key(TreeNode node) {
-        return cast(void*)cast(Object)node; // by identity: a node class may define opEquals/toHash
-    }
-
     // the index after a change would be rebuilt for every update() of a batch (expandAll): a scan is cheaper there
     private ptrdiff_t findRow(TreeNode node) {
         if (node is null)
             return -1;
         if (_indexValid)
             return rowOf(node);
+        void* k = nodeKey(node);
         foreach (i, ref r; _rows)
-            if (r.node is node)
+            if (r.key is k)
                 return i;
         return -1;
     }
@@ -233,15 +261,18 @@ class TreeRowMap {
         return w;
     }
 
-    private void appendChildRows(TreeNode parent, int depth, ref Row[] rows) {
+    // knownWidths: widths of nodes that need no measuring at that depth (rebuild(true))
+    private void appendChildRows(TreeNode parent, int depth, ref Row[] rows, KnownWidth[void*] knownWidths = null) {
         int count = parent.childCount;
         foreach (i; 0 .. count) {
             TreeNode child = parent.childNode(i);
             if (child is null)
                 continue;
-            rows ~= Row(child, depth, measure(child, depth));
+            void* k = nodeKey(child);
+            const(KnownWidth)* known = knownWidths ? k in knownWidths : null;
+            rows ~= Row(child, k, depth, known && known.depth == depth ? known.width : measure(child, depth));
             if (child.expanded)
-                appendChildRows(child, depth + 1, rows);
+                appendChildRows(child, depth + 1, rows, knownWidths);
         }
     }
 
@@ -260,7 +291,7 @@ class TreeRowMap {
                 _rows[start + newRows.length + i] = _rows[end + i];
             size_t shrink = oldCount - newRows.length;
             foreach (ref r; _rows[$ - shrink .. $])
-                r.node = null;
+                r = Row.init;
             _rows.length -= shrink;
         }
         _rows[start .. start + newRows.length] = newRows[];
@@ -529,4 +560,76 @@ unittest {
     rows.rebuild();
     assert(rows.rowCount == count);
     check("rebuild");
+}
+
+/// rebuild(true) measures only the new rows (#1350), also when old rows hold destroyed nodes (`TreeItem.clear()`)
+unittest {
+    import dlangui.widgets.tree : TreeItem, TreeItems;
+    auto tree = new TreeItems();
+    scope(exit) destroy(tree);
+    TreeItem a = tree.newChild("a", "a"d);
+    a.newChild("a1", "a1"d);
+    a.newChild("a2", "a2"d);
+    TreeItem b = tree.newChild("b", "bb"d);
+    string[] measured;
+    int width(TreeNode n, int depth) {
+        TreeItem item = cast(TreeItem)n;
+        measured ~= item.id;
+        return cast(int)item.text.length * 10 + depth;
+    }
+    auto rows = new TreeRowMap(tree, &width);
+    assert(rows.rowCount == 4 && measured.length == 4);
+    measured = null;
+    b.newChild("b1", "b1, the widest"d);
+    rows.rebuild(true);
+    assert(rows.rowCount == 5 && measured == ["b1"] && rows.maxRowWidth == 141);
+    assert(rows.width(rows.rowOf(b)) == 20); // kept
+    measured = null;
+    a.clear(); // destroys a1 and a2, which are still rows
+    rows.rebuild(true);
+    assert(rows.rowCount == 3 && measured.length == 0 && rows.maxRowWidth == 141);
+    rows.rebuild(); // all measured
+    assert(rows.rowCount == 3 && measured.length == 3);
+    // updateWidth() builds the index: no scan for the next calls
+    measured = null;
+    b.text = "b, renamed"d;
+    rows.updateWidth(b);
+    assert(rows._indexValid && measured == ["b"] && rows.width(rows.rowOf(b)) == 100);
+    // a node moved to another depth is measured there: its width has the indentation
+    measured = null;
+    TreeItem b1 = b.child(0);
+    b.removeChild(b1);
+    tree.addChild(b1);
+    rows.rebuild(true);
+    assert(rows.rowCount == 3 && measured == ["b1"] && rows.width(rows.rowOf(b1)) == 140 && rows.maxRowWidth == 140);
+}
+
+/// a node class that lists TreeNode again has another TreeNode reference than through its base class: the same row
+/// for both (#1350)
+unittest {
+    import dlangui.widgets.tree : TreeItem, TreeItems;
+    static class Relisted : TreeItem, TreeNode {
+        this(string id) { super(id, "r"d); }
+        override @property TreeNode parentNode() { return super.parentNode; }
+        override @property int childCount() { return super.childCount; }
+        override TreeNode childNode(int index) { return super.childNode(index); }
+        override @property bool expanded() { return super.expanded; }
+    }
+    auto tree = new TreeItems();
+    scope(exit) destroy(tree);
+    auto r = new Relisted("r");
+    tree.addChild(r);
+    r.newChild("r1", "r1"d);
+    TreeNode own = r;
+    TreeNode viaBase = cast(TreeItem)r; // as the rows get it from TreeItem.childNode()
+    assert(cast(void*)own !is cast(void*)viaBase); // the case tested
+    auto rows = new TreeRowMap(tree);
+    assert(rows.rowCount == 2 && rows.rowOf(own) == 0 && rows.rowOf(viaBase) == 0);
+    assert(rows.rowOfKey(TreeRowMap.nodeKey(own)) == 0 && TreeRowMap.nodeKey(own) is cast(void*)r);
+    r.collapse();
+    rows.update(own); // no index: a scan
+    assert(rows.rowCount == 1);
+    r.expand();
+    rows.update([own]);
+    assert(rows.rowCount == 2);
 }
