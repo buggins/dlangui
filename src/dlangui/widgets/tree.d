@@ -1159,12 +1159,14 @@ interface TreeAdapter {
     /// of `State`: selected, focused, hovered, pressed) as the tree keeps it; the caller measures it and
     /// lays it out; it is reused for the next row, and the adapter owns it
     Widget rowWidget(TreeNode node, int depth, uint state);
-    /// the measured size of the row of `node` (`WRAP_CONTENT`), without the states of `rowWidget()`; with
-    /// `uniformRowHeight` the height of every row is the first measured one
+    /// the measured size of the row of `node` (`WRAP_CONTENT`), without the states of `rowWidget()`; the tree
+    /// draws each row with the height returned here (#1353): with `uniformRowHeight` return the same height for
+    /// every row
     Point rowSize(TreeNode node, int depth);
     /// true if the point (`x`, `y`) is on the expand/collapse arrow of the row of `node`, laid out at `row` (#1350)
     bool expanderAt(TreeNode node, int depth, Rect row, int x, int y);
-    /// true if all rows are as high as the first measured one
+    /// true if `rowSize()` returns the same height for all rows (the first measured one); when it changes, the tree
+    /// measures all rows again
     @property bool uniformRowHeight();
     /// theme, language or DPI changed: the reused widgets are updated or created again, measured heights dropped
     void onThemeChanged();
@@ -1273,18 +1275,14 @@ class TreeRowsWidget : Widget {
     /// row at a y coordinate of the window, -1 if none
     ptrdiff_t rowAt(int y) {
         TreeRowMap rows = _treeWidget.rowMap;
-        int h = _treeWidget._rowHeight;
-        if (!rows || h <= 0 || y < _pos.top)
-            return -1;
-        size_t r = (y - _pos.top) / h;
-        return r < rows.rowCount ? cast(ptrdiff_t)r : -1;
+        return rows ? rows.rowAtY(y - _pos.top) : -1;
     }
 
     /// rectangle of a row, in window coordinates
     Rect rowRect(size_t row) {
-        int h = _treeWidget._rowHeight;
-        int top = _pos.top + cast(int)row * h;
-        return Rect(_pos.left, top, _pos.right, top + h);
+        TreeRowMap rows = _treeWidget.rowMap;
+        int top = _pos.top + rows.rowTop(row);
+        return Rect(_pos.left, top, _pos.right, top + rows.height(row));
     }
 
     /// the state a row is drawn with: Selected, Focused (selected while the tree has the focus), Hovered, Pressed
@@ -1315,7 +1313,7 @@ class TreeRowsWidget : Widget {
         _treeWidget.updateRows();
         TreeRowMap rows = _treeWidget.rowMap;
         int w = rows ? rows.maxRowWidth : 0;
-        int h = rows ? cast(int)rows.rowCount * _treeWidget._rowHeight : 0;
+        int h = rows ? rows.totalHeight : 0;
         measuredContent(parentWidth, parentHeight, w, h);
     }
 
@@ -1327,17 +1325,15 @@ class TreeRowsWidget : Widget {
         _treeWidget.updateRows();
         TreeRowMap rows = _treeWidget.rowMap;
         TreeAdapter adapter = _treeWidget.adapter;
-        int h = _treeWidget._rowHeight;
-        if (!rows || !adapter || h <= 0 || !rows.rowCount)
+        if (!rows || !adapter)
             return;
         Rect clip = buf.clipRect;
         if (!clip.intersect(_pos))
             return;
-        size_t first = (clip.top - _pos.top) / h;
-        size_t last = (clip.bottom - _pos.top + h - 1) / h; // exclusive
-        if (last > rows.rowCount)
-            last = rows.rowCount;
-        foreach (r; first .. last) {
+        ptrdiff_t first = rows.rowAtY(clip.top - _pos.top);
+        if (first < 0)
+            return;
+        for (size_t r = first; r < rows.rowCount && rows.rowTop(r) < clip.bottom - _pos.top; r++) {
             TreeNode node = rows.node(r);
             Widget w = adapter.rowWidget(node, rows.depth(r), rowState(node));
             Rect rc = rowRect(r);
@@ -1481,23 +1477,22 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
     protected TreeNode[] _pendingRowUpdates; // expanded or collapsed since the last update of the rows
     /// more pending updates than this: the rows are rebuilt instead
     enum MAX_PENDING_ROW_UPDATES = 1024;
-    protected bool _rowsNeedRebuild; // children changed (or many pending updates): rebuilt, keeping the widths of the rows that stay
+    protected bool _rowsNeedRebuild; // children changed (or many pending updates): rebuilt, keeping the sizes of the rows that stay
     protected bool _rowsNeedMeasure; // all rows measured again (theme)
     protected bool _measuredCanCollapseTopLevel; // as when the rows were measured: indentation and expanders
+    protected bool _measuredUniformRowHeight; // ditto: the adapter's heights
     protected TreeItemMark[] _measuredMarkDefs; // ditto, a copy: console labels show the marks
     // the items whose rows were measured as selected and as default (their style may change the size); addresses
     // only, never dereferenced: compared with TreeRowMap keys
     protected void* _measuredSelected;
     protected void* _measuredDefault;
-    protected int _rowHeight; // of the first row measured after all rows were measured; 0: not measured
 
     /// the adapter that draws the rows (#1350), null (default) for a widget per item
     @property TreeAdapter adapter() { return _adapter; }
     /**
         Draw the rows with an adapter instead of a widget per item (#1350): for large trees; null for a widget per
         item again. The tree owns the adapter. In adapter mode `createItemWidget()` is not used and
-        `findItemWidget()` returns null. All rows are as high as the first measured row (rows of different heights:
-        #1332 phase 4).
+        `findItemWidget()` returns null. Rows have the heights the adapter measures (#1353).
     */
     @property TreeWidgetBase adapter(TreeAdapter newAdapter) {
         if (newAdapter is _adapter)
@@ -1509,7 +1504,6 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
         if (newAdapter) {
             contentWidget = new TreeRowsWidget(this); // destroys the item widgets
             _rowMap = new TreeRowMap(null, &measureRow);
-            _rowHeight = 0;
             _needUpdateWidgets = false;
             _needUpdateWidgetStates = false;
         } else {
@@ -1527,13 +1521,9 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
     /// the visible rows in adapter mode, null without an adapter; call `updateRows()` before using them
     @property TreeRowMap rowMap() { return _rowMap; }
 
-    /// the row width for TreeRowMap; the height is uniform: the first measured one (rows of different heights:
-    /// #1332 phase 4)
-    protected int measureRow(TreeNode node, int depth) {
-        Point sz = _adapter.rowSize(node, depth);
-        if (_rowHeight <= 0)
-            _rowHeight = sz.y;
-        return sz.x;
+    /// the row size for TreeRowMap
+    protected Point measureRow(TreeNode node, int depth) {
+        return _adapter.rowSize(node, depth);
     }
 
     /// apply the changes since the last call to the rows (adapter mode)
@@ -1541,14 +1531,16 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
         if (!_rowMap)
             return;
         // by value: the definitions may be changed in place and set again
-        if (_tree.canCollapseTopLevel() != _measuredCanCollapseTopLevel || _tree.markDefs != _measuredMarkDefs) {
+        if (_tree.canCollapseTopLevel() != _measuredCanCollapseTopLevel || _tree.markDefs != _measuredMarkDefs
+                || _adapter.uniformRowHeight != _measuredUniformRowHeight) {
             _measuredCanCollapseTopLevel = _tree.canCollapseTopLevel();
             _measuredMarkDefs = _tree.markDefs.dup;
+            _measuredUniformRowHeight = _adapter.uniformRowHeight;
+            _adapter.onThemeChanged(); // drops the measured (uniform) height: the rows may be measured another way
             _rowsNeedMeasure = true;
         }
         bool measuredAll = _rowMap.root !is _tree || _rowsNeedMeasure;
         if (measuredAll) {
-            _rowHeight = 0; // from the first measured row
             if (_rowMap.root !is _tree)
                 _rowMap.root = _tree; // builds and measures all rows
             else
@@ -1578,11 +1570,21 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
         _measuredDefault = def;
     }
 
-    // the row of the node with this key, if it is a row (then the node is alive: it is in the tree)
+    // the row of the node with this key, if it is a row (then the node is alive: it is in the tree); a layout when
+    // the content size changed (this may run from drawing or scrolling, without a pending layout)
     private void measureRowAgain(void* key) {
         ptrdiff_t r = _rowMap.rowOfKey(key);
-        if (r >= 0)
-            _rowMap.updateWidth(_rowMap.node(r));
+        if (r >= 0 && measureRowAgainAt(r))
+            requestLayout();
+    }
+
+    // measures a row again; true if the content size changed. Compares the row, not totalHeight: that would compute
+    // the tops of all rows after it on every call
+    private bool measureRowAgainAt(size_t r) {
+        int oldMax = _rowMap.maxRowWidth;
+        int oldHeight = _rowMap.height(r);
+        _rowMap.updateSize(_rowMap.node(r));
+        return _rowMap.maxRowWidth != oldMax || _rowMap.height(r) != oldHeight;
     }
 
     protected bool _noCollapseForSingleTopLevelItem;
@@ -1827,13 +1829,10 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
             auto rows = cast(TreeRowsWidget)_contentWidget;
             if (rows && rows._hoverNode && TreeRowMap.nodeKey(rows._hoverNode) is cast(void*)item)
                 rows.updateTooltip(); // the marks
-            if (_rowMap && _rowMap.root is _tree) {
-                int oldMax = _rowMap.maxRowWidth;
-                _rowMap.updateWidth(item);
-                if (_rowMap.maxRowWidth != oldMax) {
-                    requestLayout();
-                    return;
-                }
+            ptrdiff_t r = _rowMap && _rowMap.root is _tree ? _rowMap.rowOf(item) : -1;
+            if (r >= 0 && measureRowAgainAt(r)) {
+                requestLayout();
+                return;
             }
             invalidate();
             return;
@@ -1929,10 +1928,10 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
     protected void scrollToRow(TreeItem item) {
         updateRows();
         ptrdiff_t r = _rowMap.rowOf(item);
-        if (r < 0 || _rowHeight <= 0)
+        if (r < 0)
             return;
-        int top = cast(int)r * _rowHeight;
-        makeRectVisible(Rect(0, top, _rowMap.maxRowWidth, top + _rowHeight), false, true);
+        int top = _rowMap.rowTop(r);
+        makeRectVisible(Rect(0, top, _rowMap.maxRowWidth, top + _rowMap.height(r)), false, true);
     }
 
     void clearSelection() {
@@ -2449,6 +2448,11 @@ unittest {
         uint[] drawnStates;
         string[] measured;
         string tallId; // a row higher than the others
+        int themeChanges;
+        override void onThemeChanged() {
+            themeChanges++;
+            super.onThemeChanged();
+        }
         // the arrow images are not in the drawable cache of unittests: an expander of a fixed size
         override protected TreeItemWidget bound(TreeNode node) {
             TreeItemWidget w = super.bound(node);
@@ -2498,8 +2502,8 @@ unittest {
     assert(adapter.measured.length == 0); // measured when used
     string[] all = ["a", "a1", "a2", "a21", "b", "c", "c1", "c2", "c3"];
     assert(tree.rowIds == all && adapter.measured == all); // each row measured once
-    int h = tree._rowHeight;
-    assert(h > 0 && adapter.rowSize(b, 0).y == h);
+    int h = tree.rowMap.height(0);
+    assert(h > 0 && adapter.rowSize(b, 0).y == h && tree.rowMap.totalHeight == 9 * h); // uniform
     adapter.measured = null;
 
     // the content: the widest row x the rows; laid out for 4 rows
@@ -2554,7 +2558,7 @@ unittest {
     assert(tree.rowIds == all);
     assert(adapter.measured == ["a1", "a2", "a21", "c1", "c2", "c3"]); // once each: a batch
     adapter.measured = null;
-    // children added and removed: a rebuild that keeps the widths; a pending collapse is in the rebuild
+    // children added and removed: a rebuild that keeps the sizes; a pending collapse is in the rebuild
     a.collapse();
     TreeItem b1 = b.newChild("b1", "B1"d);
     assert(tree._pendingRowUpdates.length == 0);
@@ -2596,22 +2600,74 @@ unittest {
     }
     assert(tree._rowsNeedRebuild && tree._pendingRowUpdates.length == 0);
     assert(tree.rowIds == ["a", "b", "b1", "c", "c1", "c3"] && adapter.measured.length == 0);
-    // rows are as high as the first measured row
+    // rows of different heights (#1353): a taller row moves the rows below it
     adapter.tallId = "b1";
-    b1.text = "B1"d;
-    assert(adapter.measured == ["b1"] && tree._rowHeight == h);
+    tree.layout(Rect(0, 0, 300, 3 * h));
+    tree.layout(Rect(0, 0, 300, 3 * h));
+    assert(!tree.needLayout);
+    int oldMaxWidth = tree.rowMap.maxRowWidth;
+    b1.text = "b1"d; // measured again
+    assert(adapter.measured == ["b1"] && tree.rowMap.height(2) == h + 7 && tree.rowMap.totalHeight == 6 * h + 7);
+    assert(tree.rowMap.maxRowWidth == oldMaxWidth && tree.needLayout); // the content height changed
     adapter.measured = null;
+    tree.layout(Rect(0, 0, 300, 3 * h));
+    tree.layoutRows();
+    rp = tree.rows.pos;
+    assert(rp.height == 6 * h + 7);
+    assert(tree.rows.rowRect(2) == Rect(rp.left, rp.top + 2 * h, rp.right, rp.top + 3 * h + 7));
+    assert(tree.rows.rowRect(3) == Rect(rp.left, rp.top + 3 * h + 7, rp.right, rp.top + 4 * h + 7));
+    assert(tree.rows.rowAt(rp.top + 3 * h + 6) == 2 && tree.rows.rowAt(rp.top + 3 * h + 7) == 3);
+    assert(tree.rows.rowAt(rp.top + 6 * h + 7) == -1);
+    draw(rp.top + 3 * h + 6, rp.top + 3 * h + 8);
+    assert(adapter.drawn == ["b1", "c"]);
+    draw(rp.top + 4 * h + 7, rp.top + 5 * h + 7);
+    assert(adapter.drawn == ["c1"]);
+    // scrolled to a row below the taller one
+    tree.makeItemVisible(a); // scrolled to the end by the selections above
+    tree.layout(Rect(0, 0, 300, 3 * h));
+    tree.layout(Rect(0, 0, 300, 3 * h));
+    assert(!tree.needLayout && tree.scrollPos.y == 0);
+    tree.makeItemVisible(b1); // its bottom
+    assert(tree._itemToShow is null && tree.scrollPos.y == 3 * h + 7 - tree.clientRect.height);
+    tree.layout(Rect(0, 0, 300, 3 * h));
+    tree.makeItemVisible(tree.items.findItemById("c3"));
+    assert(tree._itemToShow is null && tree.scrollPos.y == 6 * h + 7 - tree.clientRect.height);
+    tree.layout(Rect(0, 0, 300, 3 * h));
+    tree.makeItemVisible(b1); // partly above: its top
+    assert(tree.scrollPos.y == 2 * h);
+    tree.layout(Rect(0, 0, 300, 3 * h));
+    tree.makeItemVisible(a);
+    tree.layout(Rect(0, 0, 300, 3 * h));
+    assert(tree.scrollPos.y == 0);
+    // the selected row measured again without a pending layout (from drawing or scrolling): a layout if it changed
+    TreeItem c1x = tree.items.findItemById("c1");
+    tree.layout(Rect(0, 0, 300, 3 * h));
+    assert(!tree.needLayout);
+    adapter.tallId = "c1";
+    TreeItem oldSelected = tree.items._selectedItem;
+    tree.items._selectedItem = c1x; // no notification
+    tree.updateRows();
+    assert(tree.rowMap.height(tree.rowMap.rowOf(c1x)) == h + 7 && tree.needLayout);
+    tree.items._selectedItem = oldSelected;
+    // a theme change with a taller first row: all rows measured again, the rows below it moved
     adapter.tallId = "a";
     tree.onThemeChanged();
-    assert(tree.rowIds.length == 6 && tree._rowHeight == h + 7);
+    assert(tree.rowIds.length == 6 && tree.rowMap.height(0) == h + 7 && tree.rowMap.totalHeight == 6 * h + 7);
+    tree.layout(Rect(0, 0, 300, 3 * h));
+    tree.layoutRows();
+    rp = tree.rows.pos;
+    assert(tree.rows.rowRect(1) == Rect(rp.left, rp.top + h + 7, rp.right, rp.top + 2 * h + 7));
     adapter.tallId = null;
     tree.onThemeChanged();
-    assert(tree.rowIds.length == 6 && tree._rowHeight == h);
+    assert(tree.rowIds.length == 6 && tree.rowMap.totalHeight == 6 * h);
     adapter.measured = null;
-    // a text change: the row measured again, and the widest row
+    // a text change: the row measured again, and the widest row (a layout for the content width)
+    tree.layout(Rect(0, 0, 300, 3 * h));
+    tree.layout(Rect(0, 0, 300, 3 * h));
+    assert(!tree.needLayout);
     int maxw = tree.rowMap.maxRowWidth;
     b1.text = "B1, a longer text than the others"d;
-    assert(adapter.measured == ["b1"] && tree.rowMap.maxRowWidth > maxw);
+    assert(adapter.measured == ["b1"] && tree.rowMap.maxRowWidth > maxw && tree.needLayout);
     adapter.measured = null;
     // a theme change, other marks: all rows measured again
     assert(adapter._rowWidget !is null);
@@ -2620,11 +2676,20 @@ unittest {
     assert(tree.rowIds.length == 6 && adapter.measured.length == 6);
     adapter.measured = null;
     TreeItemMark[] defs = [TreeItemMark(1, "emblem-modified", OverlayCorner.BottomRight, 0, "modified"d)];
+    int themeChanges = adapter.themeChanges;
     tree.items.markDefs = defs;
     assert(tree.rowIds.length == 6 && adapter.measured.length == 6);
+    assert(adapter.themeChanges == themeChanges + 1); // the adapter dropped its measured height
     adapter.measured = null;
     defs[0].consoleChar = '*'; // changed in place and set again
     tree.items.markDefs = defs;
+    assert(tree.rowIds.length == 6 && adapter.measured.length == 6);
+    adapter.measured = null;
+    // the adapter measures heights another way: all rows measured again
+    adapter.uniformRowHeight = false;
+    assert(tree.rowIds.length == 6 && adapter.measured.length == 6);
+    adapter.measured = null;
+    adapter.uniformRowHeight = true;
     assert(tree.rowIds.length == 6 && adapter.measured.length == 6);
     adapter.measured = null;
     // the top-level flag: all rows measured when it changes the indentation (a single top-level item)
