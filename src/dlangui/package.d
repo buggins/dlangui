@@ -7,7 +7,7 @@ $(UL
     $(LI core: config, logger, types, i18n, files, standard actions)
     $(LI graphics: images, colors, fonts, draw buffers)
     $(LI widgets: the base widget, controls, scroll bars, progress bar, layouts, group box, lists, tabs, menus,
-        scroll widget, editors and source editor, grid, tree, process output, combo boxes, popups, app frame,
+        scroll widget, editors and source editor, grid, tree, tree grid, process output, combo boxes, popups, app frame,
         status line, docks, toolbars, charts)
     $(LI dialogs: Dialog, FileDialog, message box and input box)
     $(LI the platform (Platform, Window, APP_ENTRY_POINT) and the DML parser)
@@ -85,6 +85,7 @@ public {
     import dlangui.widgets.srcedit;
     import dlangui.widgets.grid;
     import dlangui.widgets.tree;
+    import dlangui.widgets.treegrid;
     import dlangui.widgets.processoutput;
     import dlangui.widgets.combobox;
     import dlangui.widgets.popup;

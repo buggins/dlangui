@@ -36,6 +36,7 @@
     <color id="grid_cell_text_color_header" value="#FFFFFF"/>
     <color id="grid_cell_background_header" value="#808080"/>
     <color id="grid_cell_background_header_selected" value="#008000"/>
+    <color id="grid_cell_text_color_changed" value="#FF0000"/>
     <color id="file_dialog_dir_name_color" value="#FFFF00"/>
 
     <drawable id="arrow_right_down_black" value="{'▼ ' #008000}"/>

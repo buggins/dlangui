@@ -77,6 +77,7 @@ $DLANGUI_DIR/src/dlangui/widgets/widget.d \
 $DLANGUI_DIR/src/dlangui/widgets/statusline.d \
 $DLANGUI_DIR/src/dlangui/widgets/toolbars.d \
 $DLANGUI_DIR/src/dlangui/widgets/tree.d \
+$DLANGUI_DIR/src/dlangui/widgets/treegrid.d \
 $DLANGUI_DIR/src/dlangui/widgets/controls.d \
 $DLANGUI_DIR/src/dlangui/widgets/dmlwidgets.d \
 $DLANGUI_DIR/src/dlangui/widgets/popup.d \

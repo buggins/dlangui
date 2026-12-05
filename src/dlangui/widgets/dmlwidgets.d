@@ -79,6 +79,9 @@ extern(C) void registerStandardWidgets() {
 
     mixin(registerWidgetMetadataClass!TreeWidget); // dlangui.widgets.tree
 
+    import dlangui.widgets.treegrid;
+    mixin(registerWidgetMetadataClass!TreeGridWidget); // dlangui.widgets.treegrid
+
     import dlangui.widgets.tabs;
 
     mixin(registerWidgetMetadataClass!TabWidget); // dlangui.widgets.tabs

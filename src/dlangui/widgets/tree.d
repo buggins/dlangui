@@ -2246,8 +2246,9 @@ unittest {
 
 version (unittest) {
     // TreeItemWidget measures its text, and unittests have no FontManager.instance: one test font for every request
-    // (in a struct, for the import: an imported!"dlangui.graphics.fonts" base class breaks the console test link)
-    private struct TreeTestFonts {
+    // (in a struct, for the import: an imported!"dlangui.graphics.fonts" base class breaks the console test link;
+    // package: the tree grid tests use it too)
+    package struct TreeTestFonts {
         import dlangui.graphics.fonts : Font, FontManager, FontRef, FontList, FontFamily, FontFaceProps, Glyph;
         import dlangui.core.logger : inGCFinalizer;
         static class TestFont : Font {
@@ -2280,6 +2281,17 @@ version (unittest) {
             override FontFaceProps[] getFaces() { return [FontFaceProps("Test", FontFamily.SansSerif)]; }
             override void checkpoint() {}
             override protected void forEachFontList(scope void delegate(ref FontList list) callback) { callback(_fonts); }
+        }
+    }
+
+    // the arrow images are not in the drawable cache of unittests: an expander of a fixed size, so that expander hits
+    // can be tested (package: the tree grid tests use it)
+    package class TreeTestAdapter : TreeItemsAdapter {
+        override protected TreeItemWidget bound(TreeNode node) {
+            TreeItemWidget w = super.bound(node);
+            if (w._expander)
+                w._expander.minWidth(10).minHeight(10);
+            return w;
         }
     }
 }
@@ -2603,7 +2615,7 @@ unittest {
     auto _ = useTestTheme();
 
     // records the rows drawn and measured
-    static class RecordingAdapter : TreeItemsAdapter {
+    static class RecordingAdapter : TreeTestAdapter { // an expander of a fixed size
         string[] drawn;
         uint[] drawnStates;
         string[] measured;
@@ -2612,13 +2624,6 @@ unittest {
         override void onThemeChanged() {
             themeChanges++;
             super.onThemeChanged();
-        }
-        // the arrow images are not in the drawable cache of unittests: an expander of a fixed size
-        override protected TreeItemWidget bound(TreeNode node) {
-            TreeItemWidget w = super.bound(node);
-            if (w._expander)
-                w._expander.minWidth(10).minHeight(10);
-            return w;
         }
         override Widget rowWidget(TreeNode node, int depth, uint state) {
             drawn ~= (cast(TreeItem)node).id;

@@ -1925,129 +1925,26 @@ class GridWidgetBase : ScrollWidgetBase, GridModelAdapter, MenuItemActionHandler
     }
 }
 
-class StringGridWidgetBase : GridWidgetBase {
-    this(string ID = null) {
-        super(ID);
-    }
-    /// get cell text
-    abstract UIString cellText(int col, int row);
-    /// set cell text
-    abstract StringGridWidgetBase setCellText(int col, int row, UIString text);
-    /// returns row header title
-    abstract UIString rowTitle(int row);
-    /// set row header title
-    abstract StringGridWidgetBase setRowTitle(int row, UIString title);
-    /// returns row header title
-    abstract UIString colTitle(int col);
-    /// set col header title
-    abstract StringGridWidgetBase setColTitle(int col, UIString title);
-
-    ///// selected column
-    //@property override int col() { return _col - _headerCols; }
-    ///// selected row
-    //@property override int row() { return _row - _headerRows; }
-    ///// column count
-    //@property override int cols() { return _cols - _headerCols; }
-    ///// set column count
-    //@property override GridWidgetBase cols(int c) { resize(c, rows); return this; }
-    ///// row count
-    //@property override int rows() { return _rows - _headerRows; }
-    ///// set row count
-    //@property override GridWidgetBase rows(int r) { resize(cols, r); return this; }
-    //
-    ///// set new size
-    //override void resize(int cols, int rows) {
-    //    super.resize(cols + _headerCols, rows + _headerRows);
-    //}
-
-}
-
 /**
- * Grid view with string data shown. All rows are of the same height
- */
-class StringGridWidget : StringGridWidgetBase {
-
-    protected UIString[][] _data;
-    protected UIString[] _rowTitles;
-    protected UIString[] _colTitles;
+    Grid of text cells (#1362: the drawing moved here from `StringGridWidget`, for `TreeGridWidget`): measures and
+    draws the texts of `cellText`, `colTitle` and `rowTitle`, cell and header backgrounds, the selection and the
+    column sort indicators. Subclasses keep the texts.
+*/
+class StringGridWidgetBase : GridWidgetBase {
     protected SortIndicator[] _colSortIndicators;
 
-    /// empty parameter list constructor - for usage by factory
-    this() {
-        this(null);
-    }
-    /// create with ID parameter
-    this(string ID) {
-        super(ID);
+    this(string ID = null, ScrollBarMode hscrollbarMode = ScrollBarMode.Visible, ScrollBarMode vscrollbarMode = ScrollBarMode.Visible) {
+        super(ID, hscrollbarMode, vscrollbarMode);
         styleId = STYLE_STRING_GRID;
         onThemeChanged();
     }
 
-    /// get cell text
-    override UIString cellText(int col, int row) {
-        if (col >= 0 && col < cols && row >= 0 && row < rows)
-            return _data[row][col];
-        return UIString.fromRaw("");
-    }
-
-    /// set cell text
-    override StringGridWidgetBase setCellText(int col, int row, UIString text) {
-        if (col >= 0 && col < cols && row >= 0 && row < rows)
-            _data[row][col] = text;
-        return this;
-    }
-
-    deprecated("This overload is deprecated, use the `UIString` overload instead")
-    StringGridWidgetBase setCellText(int col, int row, dstring text) {
-        if (col >= 0 && col < cols && row >= 0 && row < rows)
-            _data[row][col] = text;
-        return this;
-    }
-
-    /// set new size
+    /// set new size: the sort indicators follow the columns
     override void resize(int c, int r) {
         if (c == cols && r == rows)
             return;
         super.resize(c, r);
-        _data.length = r;
-        for (int y = 0; y < r; y++)
-            _data[y].length = c;
-        _colTitles.length = c;
         _colSortIndicators.length = c;
-        _rowTitles.length = r;
-    }
-
-    /// returns row header title
-    override UIString rowTitle(int row) {
-        return _rowTitles[row];
-    }
-    /// set row header title
-    override StringGridWidgetBase setRowTitle(int row, UIString title) {
-        _rowTitles[row] = title;
-        return this;
-    }
-
-    deprecated("This overload is deprecated, use the `UIString` overload instead")
-    StringGridWidgetBase setRowTitle(int row, dstring title) {
-        _rowTitles[row] = title;
-        return this;
-    }
-
-    /// returns row header title
-    override UIString colTitle(int col) {
-        return _colTitles[col];
-    }
-
-    /// set col header title
-    override StringGridWidgetBase setColTitle(int col, UIString title) {
-        _colTitles[col] = title;
-        return this;
-    }
-
-    deprecated("This overload is deprecated, use the `UIString` overload instead")
-    StringGridWidgetBase setColTitle(int col, dstring title) {
-        _colTitles[col] = title;
-        return this;
     }
 
     /// returns the arrow shown in the header of column col
@@ -2272,6 +2169,123 @@ class StringGridWidget : StringGridWidgetBase {
         _cellRowHeaderBackgroundDrawable = style.customDrawable("grid_cell_background_row_header");
         _cellRowHeaderSelectedBackgroundDrawable = style.customDrawable("grid_cell_background_row_header_selected");
     }
+    /// get cell text
+    abstract UIString cellText(int col, int row);
+    /// set cell text
+    abstract StringGridWidgetBase setCellText(int col, int row, UIString text);
+    /// returns row header title
+    abstract UIString rowTitle(int row);
+    /// set row header title
+    abstract StringGridWidgetBase setRowTitle(int row, UIString title);
+    /// returns row header title
+    abstract UIString colTitle(int col);
+    /// set col header title
+    abstract StringGridWidgetBase setColTitle(int col, UIString title);
+
+    ///// selected column
+    //@property override int col() { return _col - _headerCols; }
+    ///// selected row
+    //@property override int row() { return _row - _headerRows; }
+    ///// column count
+    //@property override int cols() { return _cols - _headerCols; }
+    ///// set column count
+    //@property override GridWidgetBase cols(int c) { resize(c, rows); return this; }
+    ///// row count
+    //@property override int rows() { return _rows - _headerRows; }
+    ///// set row count
+    //@property override GridWidgetBase rows(int r) { resize(cols, r); return this; }
+    //
+    ///// set new size
+    //override void resize(int cols, int rows) {
+    //    super.resize(cols + _headerCols, rows + _headerRows);
+    //}
+
+}
+
+/**
+ * Grid view with string data shown. All rows are of the same height
+ */
+class StringGridWidget : StringGridWidgetBase {
+
+    protected UIString[][] _data;
+    protected UIString[] _rowTitles;
+    protected UIString[] _colTitles;
+
+    /// empty parameter list constructor - for usage by factory
+    this() {
+        this(null);
+    }
+    /// create with ID parameter
+    this(string ID) {
+        super(ID);
+    }
+
+    /// get cell text
+    override UIString cellText(int col, int row) {
+        if (col >= 0 && col < cols && row >= 0 && row < rows)
+            return _data[row][col];
+        return UIString.fromRaw("");
+    }
+
+    /// set cell text
+    override StringGridWidgetBase setCellText(int col, int row, UIString text) {
+        if (col >= 0 && col < cols && row >= 0 && row < rows)
+            _data[row][col] = text;
+        return this;
+    }
+
+    deprecated("This overload is deprecated, use the `UIString` overload instead")
+    StringGridWidgetBase setCellText(int col, int row, dstring text) {
+        if (col >= 0 && col < cols && row >= 0 && row < rows)
+            _data[row][col] = text;
+        return this;
+    }
+
+    /// set new size
+    override void resize(int c, int r) {
+        if (c == cols && r == rows)
+            return;
+        super.resize(c, r);
+        _data.length = r;
+        for (int y = 0; y < r; y++)
+            _data[y].length = c;
+        _colTitles.length = c;
+        _rowTitles.length = r;
+    }
+
+    /// returns row header title
+    override UIString rowTitle(int row) {
+        return _rowTitles[row];
+    }
+    /// set row header title
+    override StringGridWidgetBase setRowTitle(int row, UIString title) {
+        _rowTitles[row] = title;
+        return this;
+    }
+
+    deprecated("This overload is deprecated, use the `UIString` overload instead")
+    StringGridWidgetBase setRowTitle(int row, dstring title) {
+        _rowTitles[row] = title;
+        return this;
+    }
+
+    /// returns row header title
+    override UIString colTitle(int col) {
+        return _colTitles[col];
+    }
+
+    /// set col header title
+    override StringGridWidgetBase setColTitle(int col, UIString title) {
+        _colTitles[col] = title;
+        return this;
+    }
+
+    deprecated("This overload is deprecated, use the `UIString` overload instead")
+    StringGridWidgetBase setColTitle(int col, dstring title) {
+        _colTitles[col] = title;
+        return this;
+    }
+
 }
 
 //import dlangui.widgets.metadata;

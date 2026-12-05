@@ -7,6 +7,10 @@ class TreeExample : HorizontalLayout
     this(string ID)
     {
         super(ID);
+        layoutWidth = FILL_PARENT;
+        // left half: a tree and a panel controlled by it; right half: a tree grid
+        HorizontalLayout treePanel = new HorizontalLayout();
+        treePanel.layoutWidth(FILL_PARENT).layoutHeight(FILL_PARENT);
 
         TreeWidget tree = new TreeWidget("TREE1");
         tree.layoutWidth(WRAP_CONTENT).layoutHeight(FILL_PARENT);
@@ -51,7 +55,6 @@ class TreeExample : HorizontalLayout
         };
 
         LinearLayout treeControlledPanel = new VerticalLayout();
-        layoutWidth = FILL_PARENT;
         treeControlledPanel.layoutWidth = FILL_PARENT;
         treeControlledPanel.layoutHeight = FILL_PARENT;
         TextWidget treeItemLabel = new TextWidget("TREE_ITEM_DESC");
@@ -77,9 +80,12 @@ class TreeExample : HorizontalLayout
             markBoxes ~= cb;
             treeControlledPanel.addChild(cb);
         }
-        addChild(tree);
+        treePanel.addChild(tree);
+        treePanel.addChild(new ResizerWidget());
+        treePanel.addChild(treeControlledPanel);
+        addChild(treePanel);
         addChild(new ResizerWidget());
-        addChild(treeControlledPanel);
+        addChild(createTreeGrid());
 
         tree.selectionChange = delegate(TreeItems source, TreeItem selectedItem, bool activated) {
             dstring label = "Selected item: "d ~ toUTF32(selectedItem.id) ~ (activated ? " selected + activated"d : " selected"d);
@@ -89,5 +95,77 @@ class TreeExample : HorizontalLayout
         };
 
         tree.items.selectItem(tree.items.child(0));
+    }
+    /// a tree grid (#307): the variables of a debugger, with the tree in the second column; "Step" changes some
+    /// values and marks them as changed
+    static Widget createTreeGrid() {
+        VerticalLayout panel = new VerticalLayout();
+        panel.layoutWidth(FILL_PARENT).layoutHeight(FILL_PARENT);
+        auto grid = new TreeGridWidget("TREE_GRID");
+        grid.layoutWidth(FILL_PARENT).layoutHeight(FILL_PARENT);
+        grid.cols = 4;
+        grid.treeColumn = 1;
+        grid.setColTitle(0, "Kind"d).setColTitle(1, "Name"d).setColTitle(2, "Type"d).setColTitle(3, "Value"d);
+        // widths in pixels at 100% (the grid follows DPI changes), or in console cells
+        int width(int px, int cells) { return WIDGET_STYLE_CONSOLE ? cells : scaledPixels(px); }
+        grid.setColWidth(0, width(60, 6));
+        grid.setColWidth(2, width(90, 11));
+        grid.setColWidth(3, width(120, 14));
+
+        TreeGridItem variable(TreeItem parent, string id, dstring kind, dstring name, dstring type, dstring value) {
+            auto item = new TreeGridItem(id, name, [kind, ""d, type, value]);
+            parent.addChild(item);
+            return item;
+        }
+        TreeItem root = grid.items;
+        TreeGridItem counter = variable(root, "counter", "local"d, "counter"d, "int"d, "0"d);
+        TreeGridItem p = variable(root, "p", "local"d, "p"d, "Point"d, "{x: 1, y: 2}"d);
+        TreeGridItem px = variable(p, "p.x", "field"d, "x"d, "int"d, "1"d);
+        variable(p, "p.y", "field"d, "y"d, "int"d, "2"d);
+        TreeGridItem r = variable(root, "r", "local"d, "r"d, "Rect"d, "{...}"d);
+        foreach (corner; ["topLeft", "bottomRight"]) {
+            TreeGridItem c = variable(r, "r." ~ corner, "field"d, toUTF32(corner), "Point"d, "{x: 0, y: 0}"d);
+            variable(c, "r." ~ corner ~ ".x", "field"d, "x"d, "int"d, "0"d);
+            variable(c, "r." ~ corner ~ ".y", "field"d, "y"d, "int"d, "0"d);
+        }
+        TreeGridItem name = variable(root, "name", "param"d, "name"d, "string"d, "\"hello\""d);
+        // 10,000 elements, created when first expanded (lazy children)
+        TreeGridItem values = variable(root, "values", "local"d, "values"d, "int[10000]"d, "[...]"d);
+        values.lazyChildren = true;
+        grid.childrenNeeded = delegate(TreeItems source, TreeItem item) {
+            import std.conv : to;
+            if (item !is values)
+                return;
+            foreach (i; 0 .. 10_000)
+                variable(item, "values." ~ to!string(i), "elem"d, "[" ~ to!dstring(i) ~ "]", "int"d, to!dstring(i * i));
+        };
+
+        TextWidget selected = new TextWidget(null, "Selected: none"d);
+        grid.selectionChange = delegate(TreeItems source, TreeItem item, bool activated) {
+            selected.text = "Selected: "d ~ (item ? toUTF32(item.id) : "none"d) ~ (activated ? " (activated)"d : ""d);
+        };
+        int step;
+        Button stepButton = new Button(null, "Step"d);
+        stepButton.click = delegate(Widget w) {
+            import std.conv : to;
+            step++;
+            // a value is marked as changed when it differs from the previous step
+            void set(TreeGridItem item, dstring value) {
+                TreeGridCell c = item.cell(3);
+                item.setCell(3, TreeGridCell(value, c.text != value ? GridCellFlag.Changed : GridCellFlag.None));
+            }
+            set(counter, to!dstring(step));
+            set(px, to!dstring(1 + step / 2));
+            set(p, "{x: "d ~ to!dstring(1 + step / 2) ~ ", y: 2}"d);
+            set(name, step % 3 ? "\"hello\""d : "\"world\""d);
+            return true;
+        };
+        HorizontalLayout bar = new HorizontalLayout();
+        bar.layoutWidth = FILL_PARENT;
+        bar.addChild(stepButton);
+        bar.addChild(selected);
+        panel.addChild(bar);
+        panel.addChild(grid);
+        return panel;
     }
 }
