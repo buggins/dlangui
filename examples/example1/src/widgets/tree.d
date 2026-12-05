@@ -39,6 +39,16 @@ class TreeExample : HorizontalLayout
         tree32.newChild("group3_2_5", "Group 3 item 2 subitem 5"d);
         tree3.newChild("g3_5", "Group 3 item 5"d);
         tree3.newChild("g3_6", "Group 3 item 6"d);
+        // lazy children (#1356): created when the group is first expanded; the subgroups are lazy too
+        TreeItem lazyGroup = tree.items.newChild("lazy", "Lazy group"d);
+        lazyGroup.lazyChildren = true;
+        tree.childrenNeeded = delegate(TreeItems source, TreeItem item) {
+            import std.conv : to;
+            foreach (i; 1 .. 4) {
+                TreeItem child = item.newChild(item.id ~ "_" ~ to!string(i), item.text ~ " / "d ~ to!dstring(i));
+                child.lazyChildren = item.level < 3;
+            }
+        };
 
         LinearLayout treeControlledPanel = new VerticalLayout();
         layoutWidth = FILL_PARENT;
