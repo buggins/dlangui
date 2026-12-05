@@ -85,6 +85,10 @@ DlangUI is a cross-platform GUI library for the D programming language.
   - Test-only imports go into the `unittest` block or the test helper that uses them (a helper class or struct can
     import inside its body; an attribute can use `imported!"module".name`), not into a module-level
     `version (unittest)` block: non-test code that uses such an import passes `dub test` and breaks the release build.
+    Not as a base class: `class TestFont : imported!"dlangui.graphics.fonts".Font` in a module-level
+    `version (unittest)` block broke the `dub test -c console` link (undefined `jni` ModuleInfo, from the android
+    modules) while `dub test` passed (#1350); put such helpers into a struct that imports in its body (tree.d
+    `TreeTestFonts`; the struct can stay in a `version (unittest)` block: only where the import goes matters).
   - A comment directly above every `@trusted` says why it is safe (see the `@safe` notes under CI).
 - `AGENTS.md` is tracked (since 2026-11-28; untracked before). `AGENTS.local.md`, `PLAN.md`, `BACKLOG.md` and
   `WORDWRAP.md` are local files (`.git/info/exclude`): never commit them.
@@ -135,6 +139,11 @@ There are no GUI or integration tests. Testing tips:
   `forEachLineMatch`, `currentMatchIndex`, `nextMatchIndex`). Tests that need drawables swap in a temporary
   `_drawableCache`/`_imageCache` (resources.d tests, #1160); ImageCache doesn't exist in console builds.
   `SourceEdit` crashes already in its constructor (checked for #1291); test `EditableContent` directly.
+  Widgets that only measure and draw text work with a test font manager: tree.d tests set `FontManager.instance` to
+  `TreeTestFonts.TestFontManager` (fixed metrics, no glyphs) and lay out and draw `TreeItemWidget` and the
+  adapter-mode tree into a `ColorDrawBuf` (#1347, #1350). They return first if a font manager is already set
+  (`if (FontManager.instance !is null) return;`: it would leak; check that the test runs to its end, see above) and
+  reset it to null at scope end.
 - `EditableContent` file tests (#1276-#1294): `version(unittest)` hooks `EditableContent.testHookAfterRead`
   (called after each read in `load()`; change the file there, or throw `ErrnoException`/`Exception` to reach the
   error paths) and `dlangui.core.files.safeWriteTestHook` (throw to simulate a failed save). Set a throwing hook
@@ -215,6 +224,13 @@ There are no GUI or integration tests. Testing tips:
     message bar buttons add a temporary key hook to the editor in the Windows copy (e.g. F9/F11/F12 ->
     `onMessageAction(bar, externalChangeActions(_externalChangeShown)[i])`). Typing with .NET `SendKeys` (it
     activates our window) can't send Ctrl+letter (Ctrl+S/F/H/R): use menus; `^{END}` works.
+    The real mouse cursor counts too: our Win32 backend calls `SetCapture`/`ReleaseCapture` on posted button
+    down/up, and each capture change makes Windows send a `WM_MOUSEMOVE` at the real cursor's position; with the
+    real cursor outside the window, `TrackMouseEvent` posts `WM_MOUSELEAVE` at once. Either can land between posted
+    messages: it clears a posted hover or breaks a posted double click (likely the #1334 misses too), so results
+    change from run to run (#1350). Never move the real cursor (it is the user's). A run counts only if a temporary
+    log of `WM_MOUSEMOVE`/`WM_MOUSELEAVE` in `onMouse` shows nothing between the posted messages; else use a click
+    and a posted Enter, or the expander, instead of a double click or a hover.
   - Window activation without touching other windows: post `WM_ACTIVATE` with wParam 0, then 1; it runs
     focus-triggered code such as the EditBox external change check.
   - A window screenshot (`PrintWindow`) paints the window: it can show a change that was never drawn on screen
@@ -424,7 +440,7 @@ Widget catalog, by module:
 | `srcedit.d` | SourceEdit (code editor) |
 | `lists.d` | ListWidget, StringListWidget, ListAdapter family |
 | `grid.d` | GridWidgetBase, StringGridWidget, adapters |
-| `tree.d` | TreeWidget, TreeItem |
+| `tree.d` | TreeWidget, TreeItem; adapter mode for large trees (TreeAdapter, TreeItemsAdapter; rows from `core/treerows.d` TreeRowMap; #1347, #1350) |
 | `tabs.d` | TabWidget, TabControl, TabHost |
 | `menu.d` | MainMenu, PopupMenu, MenuItem |
 | `combobox.d` | ComboBox, ComboEdit, IconTextComboBox |
