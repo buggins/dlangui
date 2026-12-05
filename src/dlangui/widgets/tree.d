@@ -146,6 +146,7 @@ class TreeItem : TreeNode {
     protected UIString _text;
     protected ObjectList!TreeItem _children;
     protected bool _expanded;
+    protected bool _lazyChildren;
 
     this(string id) {
         _id = id;
@@ -264,6 +265,44 @@ class TreeItem : TreeNode {
     }
     @property bool expanded() { return _expanded; }
     @property protected TreeItem expanded(bool expanded) { _expanded = expanded; return this; }
+
+    /**
+        True if the children are created when the item is first expanded (#1356): `TreeWidgetBase.childrenNeeded`
+        (or `TreeItems.childrenNeededListener` without a tree widget) adds them. While set, `hasChildren` is true.
+        Setting it to true removes the children (as `clear()`: a selection below the item is cleared) and collapses
+        the item (the expand listener gets it, as from `collapseAll()`); the item is filled again on its next
+        expand. `expandAll()` skips lazy items below the item it is called on, unless asked to fill them.
+    */
+    @property bool lazyChildren() { return _lazyChildren; }
+    /// ditto
+    @property TreeItem lazyChildren(bool value) {
+        if (_lazyChildren == value)
+            return this;
+        _lazyChildren = value;
+        if (!value) {
+            onUpdate(this); // the expander changes
+            return this;
+        }
+        bool collapsed = _expanded;
+        _expanded = false;
+        clear(); // notifies the content change: the expander and the rows below it change
+        if (collapsed)
+            notifyExpandedStates([this]);
+        return this;
+    }
+
+    // asks the tree for the children of a lazy item, once; false if the item is not in a tree (it stays lazy)
+    private bool fillLazyChildren() {
+        if (!_lazyChildren)
+            return true;
+        TreeItems r = root;
+        if (!r)
+            return false;
+        _lazyChildren = false; // before the call: the listener may expand this item itself
+        r.onChildrenNeeded(this);
+        return true;
+    }
+
     /** Returns true if this item and all parents are expanded. */
     bool isFullyExpanded() {
         if (!_expanded)
@@ -278,10 +317,16 @@ class TreeItem : TreeNode {
             return _parent.isFullyExpanded();
         return false;
     }
+    /// expands this item and its parents; a lazy item gets its children first (#1356), and stays collapsed while
+    /// it is not in a tree
     void expand() {
         if (!_expanded) {
-            _expanded = true;
-            onExpandedStateChanged();
+            if (!fillLazyChildren())
+                return;
+            if (!_expanded) { // the listener may have expanded it
+                _expanded = true;
+                onExpandedStateChanged();
+            }
         }
         if (_parent)
             _parent.expand();
@@ -303,9 +348,11 @@ class TreeItem : TreeNode {
     /// expand this node, all nodes below it (also below already expanded ones) and its parents; the tree is notified
     /// once, the expandedChange signal gets each changed item (#1336: a layout per folder made this slow for large
     /// trees). The states are set directly: overrides of expand() or toggleExpand() aren't called.
-    void expandAll() {
+    /// Lazy items below this node stay collapsed unless `fillLazy` is true: then they get their children and are
+    /// expanded too (#1356). This node gets its children as with `expand()`.
+    void expandAll(bool fillLazy = false) {
         TreeItem[] changed;
-        collectSubtreeExpanded(true, changed, true);
+        collectSubtreeExpanded(true, changed, true, fillLazy);
         for (TreeItem p = _parent; p !is null && !p.isRoot; p = p._parent) {
             if (!p._expanded) {
                 p._expanded = true;
@@ -325,8 +372,11 @@ class TreeItem : TreeNode {
             if (auto r = root)
                 r.onExpandedStatesChange(changed);
     }
-    /// nodes with children; the node expandAll() is called on also without children
-    private void collectSubtreeExpanded(bool expand, ref TreeItem[] changed, bool top) {
+    /// nodes with children; the node expandAll() is called on also without children; lazy nodes are filled first
+    /// (the top one always, the others with fillLazy) or skipped
+    private void collectSubtreeExpanded(bool expand, ref TreeItem[] changed, bool top, bool fillLazy = false) {
+        if (expand && _lazyChildren && (!(top || fillLazy) || !fillLazyChildren()))
+            return; // stays collapsed
         if (!hasChildren && !(top && expand))
             return;
         if (expand ? !_expanded : (_expanded && canCollapse)) {
@@ -334,7 +384,7 @@ class TreeItem : TreeNode {
             changed ~= this;
         }
         foreach (c; _children)
-            c.collectSubtreeExpanded(expand, changed, false);
+            c.collectSubtreeExpanded(expand, changed, false, fillLazy);
     }
 
     @property TreeItem selectedItem() {
@@ -411,8 +461,8 @@ class TreeItem : TreeNode {
         return _children.opApply(callback);
     }
 
-    /// returns true if item has at least one child
-    @property bool hasChildren() { return childCount > 0; }
+    /// returns true if item has at least one child, or gets its children when expanded (`lazyChildren`)
+    @property bool hasChildren() { return childCount > 0 || _lazyChildren; }
 
     /// returns number of children of this widget
     @property int childCount() { return _children.count; }
@@ -552,6 +602,12 @@ interface OnTreeRowsChangeListener {
     void onTreeRowsChange(TreeItems source, TreeItem item);
 }
 
+/// a lazy item (`TreeItem.lazyChildren`) is expanded for the first time: add its children (#1356); none makes it a
+/// leaf
+interface OnTreeChildrenNeededListener {
+    void onTreeChildrenNeeded(TreeItems source, TreeItem item);
+}
+
 class TreeItems : TreeItem {
     // signal handler OnTreeContentChangeListener
     Listener!OnTreeContentChangeListener contentListener;
@@ -560,6 +616,8 @@ class TreeItems : TreeItem {
     Listener!OnTreeExpandedStateListener expandListener;
     Listener!OnTreeItemChangeListener itemChangeListener;
     Listener!OnTreeRowsChangeListener rowsChangeListener;
+    /// adds the children of lazy items (#1356); a tree widget forwards it to `TreeWidgetBase.childrenNeeded`
+    Listener!OnTreeChildrenNeededListener childrenNeededListener;
 
     protected TreeItemMark[] _markDefs;
     /// definitions of item marks: overlay icons drawn on item icons for set TreeItem.marks flags
@@ -596,6 +654,12 @@ class TreeItems : TreeItem {
             }
         }
         onStateChange();
+    }
+
+    /// called by lazy items when they are first expanded (#1356)
+    void onChildrenNeeded(TreeItem item) {
+        if (childrenNeededListener.assigned)
+            childrenNeededListener(this, item);
     }
 
     /// called by items when they were expanded or collapsed (#1350)
@@ -1457,7 +1521,7 @@ class TreeRowsWidget : Widget {
 }
 
 /// Abstract tree widget
-class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateChangeListener, OnTreeSelectionChangeListener, OnTreeExpandedStateListener, OnTreeItemChangeListener, OnTreeRowsChangeListener, OnKeyHandler {
+class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateChangeListener, OnTreeSelectionChangeListener, OnTreeExpandedStateListener, OnTreeItemChangeListener, OnTreeRowsChangeListener, OnTreeChildrenNeededListener, OnKeyHandler {
 
     protected TreeItems _tree;
 
@@ -1467,6 +1531,8 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
     Signal!OnTreeExpandedStateListener expandedChange;
     /// allows to provide individual popup menu for items
     Listener!OnTreePopupMenuListener popupMenu;
+    /// adds the children of a lazy item when it is first expanded (`TreeItem.lazyChildren`, #1356)
+    Listener!OnTreeChildrenNeededListener childrenNeeded;
 
     protected bool _needUpdateWidgets;
     protected bool _needUpdateWidgetStates;
@@ -1619,6 +1685,7 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
         _tree.expandListener = this;
         _tree.itemChangeListener = this;
         _tree.rowsChangeListener = this;
+        _tree.childrenNeededListener = this;
 
         _needUpdateWidgets = true;
         _needUpdateWidgetStates = true;
@@ -1693,10 +1760,20 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
             _needUpdateWidgets = false; // no item widgets: the rows are updated from the notifications
             return;
         }
+        // the focused row is destroyed with the others: the selected item's new row gets the focus (#1356: e.g. a
+        // lazy item filled from the keyboard)
+        Window w = window;
+        Widget focused = w ? w.focusedWidget : null;
+        bool rowFocused = focused && _contentWidget.isChild(focused);
         _contentWidget.removeAllChildren();
         addWidgets(_tree);
         _needUpdateWidgets = false;
         _needUpdateWidgetStates = true; // new rows are visible and not selected: set visibility, selection (#1334)
+        if (rowFocused)
+            if (TreeItem item = _tree.selectedItem)
+                if (TreeItemWidget widget = findItemWidget(item)) // applies the row states
+                    if (widget.visibility == Visibility.Visible)
+                        widget.setFocus();
     }
 
     void clearAllItems() {
@@ -1801,12 +1878,28 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
             // the end of expandAll()/collapseAll(): rows and positions up to date when it returns, as after a toggle
             _layoutAfterExpandedStates = false;
             _needUpdateWidgetStates = true;
-            layout(pos);
+            layoutUnlessRowsRecreated();
             return;
         }
         _needUpdateWidgetStates = true;
         requestLayout();
         //updateScrollBars();
+    }
+
+    /// lays out at once after expanded state changes, so that rows and positions are up to date when they return;
+    /// rows waiting to be recreated (e.g. a lazy item just filled, #1356) are recreated in the next layout instead:
+    /// this runs from input handlers of the rows, which must not be destroyed while they run
+    protected void layoutUnlessRowsRecreated() {
+        if (_needUpdateWidgets)
+            requestLayout();
+        else
+            layout(pos);
+    }
+
+    /// forwards to `childrenNeeded` (#1356)
+    override void onTreeChildrenNeeded(TreeItems source, TreeItem item) {
+        if (childrenNeeded.assigned)
+            childrenNeeded(source, item);
     }
 
     /// adapter mode: the rows below an expanded or collapsed item are updated before they are used next (#1350)
@@ -1857,7 +1950,7 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
         if (source.expandedStatesChanging)
             _layoutAfterExpandedStates = true; // one of many items (expandAll/collapseAll): lay out once, after all (#1336)
         else
-            layout(pos);
+            layoutUnlessRowsRecreated();
         //requestLayout();
         //updateScrollBars();
     }
@@ -2801,6 +2894,46 @@ unittest {
     tree.rows.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.UP, 0));
     assert(tree.items.selectedItem is b);
 
+    // lazy items (#1356): the expander fills and expands them, as a double click and Enter do
+    int filled;
+    tree.childrenNeeded = delegate(TreeItems source, TreeItem item) {
+        filled++;
+        item.newChild(item.id ~ "_1", "Child"d);
+    };
+    TreeItem lz = tree.items.newChild("lz", "Lazy"d);
+    lz.lazyChildren = true;
+    tree.layout(Rect(0, 0, 300, 8 * h));
+    tree.layoutRows();
+    rp = tree.rows.pos;
+    assert(tree.rowIds == ["a", "b", "b1", "c", "c1", "lz"]);
+    ex = -1;
+    foreach (x; rp.left .. rp.right)
+        if (adapter.expanderAt(lz, 0, tree.rows.rowRect(5), x, rowY(5))) {
+            ex = cast(short)x;
+            break;
+        }
+    assert(ex >= 0); // a lazy item has an expander
+    click(ex, rowY(5));
+    assert(filled == 1 && lz.expanded && tree.rowIds == ["a", "b", "b1", "c", "c1", "lz", "lz_1"]);
+    lz.clear();
+    lz.lazyChildren = true; // filled again on the next expand
+    assert(!lz.expanded && tree.rowIds == ["a", "b", "b1", "c", "c1", "lz"]);
+    tree.layout(Rect(0, 0, 300, 8 * h));
+    tree.layoutRows();
+    click(tx, rowY(5));
+    click(tx, rowY(5)); // a double click toggles it: it has children
+    assert(filled == 2 && lz.expanded && activations == 2);
+    assert(tree.rowIds == ["a", "b", "b1", "c", "c1", "lz", "lz_1"]);
+    lz.clear();
+    lz.lazyChildren = true;
+    tree.selectItem(lz, false);
+    tree.rows.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.RETURN, 0));
+    assert(filled == 3 && lz.expanded && activations == 2);
+    tree.selectItem(a, false); // removing the selected item would select and show c
+    tree.items.removeChild("lz");
+    destroy(lz);
+    tree.layout(Rect(0, 0, 300, 8 * h));
+
     // scrolled to a selected item after the pending layout; focused at once
     assert(tree.rowIds == ["a", "b", "b1", "c", "c1"]);
     tree.layout(Rect(0, 0, 300, 2 * h));
@@ -2830,6 +2963,168 @@ unittest {
     assert(tree.rowIds == ["a", "b", "b1", "c", "c1"]);
 }
 
+/// lazy children (#1356): the listener adds them when an item is first expanded
+unittest {
+    auto tree = new TreeItems();
+    scope(exit) destroy(tree);
+    TreeItem[] asked;
+    int childCount = 2;
+    int lazyBelowLevel; // children of items above this level are lazy too
+    bool expandInListener;
+    tree.childrenNeededListener = delegate(TreeItems source, TreeItem item) {
+        assert(source is tree && !item.lazyChildren);
+        asked ~= item;
+        foreach (i; 0 .. childCount) {
+            TreeItem child = item.newChild(item.id ~ "_" ~ cast(char)('0' + i), "x"d);
+            if (item.level < lazyBelowLevel)
+                child.lazyChildren = true;
+        }
+        if (expandInListener)
+            item.expand();
+    };
+    int contentChanges, rowsChanges;
+    TreeItem[] expandNotified;
+    tree.contentListener = delegate(TreeItems source) { contentChanges++; };
+    tree.rowsChangeListener = delegate(TreeItems source, TreeItem item) { rowsChanges++; };
+    tree.expandListener = delegate(TreeItems source, TreeItem item) { expandNotified ~= item; };
+
+    // the first expand fills the item, once
+    TreeItem a = tree.newChild("a", "A"d);
+    assert(a.expanded && !a.hasChildren);
+    contentChanges = 0;
+    a.lazyChildren = true;
+    assert(a.lazyChildren && a.hasChildren && !a.expanded && a.childCount == 0 && asked.length == 0);
+    assert(contentChanges == 1 && expandNotified == [a]); // the expander and the rows change; collapsed
+    rowsChanges = 0;
+    a.expand();
+    assert(asked == [a] && a.childCount == 2 && a.expanded && !a.lazyChildren && rowsChanges == 1);
+    a.collapse();
+    a.expand();
+    assert(asked.length == 1 && a.childCount == 2);
+    // reloaded by setting the flag again: the children are removed (no duplicates after the next fill), the item
+    // collapsed with a notification, a selection below it cleared; filled again, also through toggleExpand()
+    tree.selectItem(a.child(1));
+    expandNotified = null;
+    a.lazyChildren = true;
+    assert(!a.expanded && a.hasChildren && a.childCount == 0 && expandNotified == [a] && tree.selectedItem is null);
+    tree.toggleExpand(a);
+    assert(asked == [a, a] && a.childCount == 2 && a.expanded && a.child(1).id == "a_1");
+    // collapsed already: no notification; the item itself stays selected
+    a.collapse();
+    tree.selectItem(a);
+    expandNotified = null;
+    a.lazyChildren = true;
+    assert(a.childCount == 0 && expandNotified.length == 0 && tree.selectedItem is a);
+    a.expand();
+    assert(asked.length == 3 && a.childCount == 2);
+    // nothing added: a leaf, expanded
+    childCount = 0;
+    TreeItem b = tree.newChild("b", "B"d);
+    b.lazyChildren = true;
+    b.expand();
+    assert(asked[$ - 1] is b && !b.hasChildren && b.expanded);
+    // a listener that expands the item itself: called once, one change of the rows
+    childCount = 1;
+    expandInListener = true;
+    TreeItem c = tree.newChild("c", "C"d);
+    c.lazyChildren = true;
+    rowsChanges = 0;
+    c.expand();
+    assert(asked[$ - 1] is c && asked.length == 5 && c.childCount == 1 && c.expanded && rowsChanges == 1);
+    expandInListener = false;
+    // not in a tree: stays collapsed and lazy until it is expanded in one
+    auto d = new TreeItem("d", "D"d);
+    d.lazyChildren = true;
+    d.expand();
+    assert(d.lazyChildren && !d.expanded && asked.length == 5);
+    tree.addChild(d);
+    d.expand();
+    assert(asked[$ - 1] is d && d.childCount == 1 && d.expanded);
+    // the flag cleared before an expand: a leaf at once, and the tree is told
+    TreeItem f = tree.newChild("f", "F"d);
+    f.lazyChildren = true;
+    contentChanges = 0;
+    f.lazyChildren = false;
+    assert(!f.hasChildren && contentChanges == 1);
+    // without a listener: a leaf
+    tree.childrenNeededListener = cast(void delegate(TreeItems, TreeItem))null;
+    TreeItem e = tree.newChild("e", "E"d);
+    e.lazyChildren = true;
+    e.expand();
+    assert(!e.lazyChildren && !e.hasChildren && e.expanded && asked.length == 6);
+    tree.childrenNeededListener = delegate(TreeItems source, TreeItem item) {
+        asked ~= item;
+        foreach (i; 0 .. childCount) {
+            TreeItem child = item.newChild(item.id ~ "_" ~ cast(char)('0' + i), "x"d);
+            if (item.level < lazyBelowLevel)
+                child.lazyChildren = true;
+        }
+    };
+
+    // expandAll() skips lazy items below the item, expandAll(true) fills them, also lazy items among new children
+    TreeItem p = tree.newChild("p", "P"d);
+    TreeItem p1 = p.newChild("p1", "P1"d);
+    p1.lazyChildren = true;
+    p.collapse();
+    p.expandAll();
+    assert(p.expanded && !p1.expanded && p1.lazyChildren && asked.length == 6);
+    childCount = 2;
+    lazyBelowLevel = 3; // p1 (level 2) gets lazy children, they (level 3) get leaves
+    p.expandAll(true);
+    assert(asked.length == 9 && asked[6] is p1 && p1.expanded && p1.childCount == 2);
+    foreach (i; 0 .. 2) {
+        TreeItem x = p1.child(i);
+        assert(!x.lazyChildren && x.expanded && x.childCount == 2 && !x.child(0).lazyChildren);
+    }
+    // the item expandAll() is called on is filled as with expand()
+    lazyBelowLevel = 0;
+    TreeItem q = tree.newChild("q", "Q"d);
+    q.lazyChildren = true;
+    q.expandAll();
+    assert(asked[$ - 1] is q && q.expanded && q.childCount == 2);
+}
+
+/// lazy children in widget mode (#1356): the item widgets of the new children appear after the expand
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    import dlangui.graphics.fonts : FontManager;
+    if (FontManager.instance !is null)
+        return; // the test needs its own font manager
+    FontManager.instance = new TreeTestFonts.TestFontManager;
+    scope(exit) FontManager.instance = null;
+    auto _ = useTestTheme();
+    auto tree = new TreeWidget("lazy_tree", ScrollBarMode.Invisible, ScrollBarMode.Invisible);
+    scope(exit) destroy(tree);
+    tree.childrenNeeded = delegate(TreeItems source, TreeItem item) {
+        item.newChild("c1", "C1"d);
+        item.newChild("c2", "C2"d);
+    };
+    TreeItem lz = tree.items.newChild("lz", "Lazy"d);
+    lz.lazyChildren = true;
+    tree.layout(Rect(0, 0, 300, 200));
+    assert(tree.contentWidget.childCount == 1);
+    TreeItemWidget w = tree.findItemWidget(lz);
+    assert(w && w._expander && w._expander.visibility == Visibility.Visible); // an expander before it has children
+    // a click on the expander: the row and its expander must survive their own click handler; the rows are
+    // recreated in the next layout
+    w._expander.click(w._expander);
+    assert(lz.expanded && lz.childCount == 2 && tree.contentWidget.isChild(w, false));
+    tree.layout(Rect(0, 0, 300, 200));
+    assert(tree.contentWidget.childCount == 3 && !tree.contentWidget.isChild(w, false));
+    TreeItemWidget w1 = tree.findItemWidget(lz.child(0));
+    assert(w1 && w1.visibility == Visibility.Visible);
+    // the same for expandAll(), which lays out at its end
+    TreeItem lz2 = tree.items.newChild("lz2", "Lazy 2"d);
+    lz2.lazyChildren = true;
+    tree.layout(Rect(0, 0, 300, 200));
+    TreeItemWidget w2 = tree.findItemWidget(lz2);
+    assert(w2);
+    lz2.expandAll();
+    assert(lz2.expanded && lz2.childCount == 2 && tree.contentWidget.isChild(w2, false));
+    tree.layout(Rect(0, 0, 300, 200));
+    assert(tree.contentWidget.childCount == 6);
+}
+
 /// expandAll()/collapseAll() change the whole subtree (also below expanded nodes) and notify the tree once: the
 /// expandedChange signal gets each changed item, the tree lays out once after all of them, not per folder (#1336)
 unittest {
@@ -2843,6 +3138,9 @@ unittest {
         override void layout(Rect rc) { layouts++; } // count only
         @property bool needsStateUpdate() { return _needUpdateWidgetStates; }
         void clearStateUpdate() { _needUpdateWidgetStates = false; }
+        // the rows of the items added, as a real layout recreates them: expanded states lay out at once only when
+        // no rows wait to be recreated (#1356)
+        void recreateRows() { updateWidgets(); }
     }
     auto tree = new TestTree;
     scope(exit) destroy(tree);
@@ -2864,6 +3162,7 @@ unittest {
     a.newChild("a2", "A2"d);
     tree.items.newChild("b", "B"d);
     a11.collapse(); // collapsed below an expanded node
+    tree.recreateRows();
     tree.clearStateUpdate();
     a.expandAll();
     assert(a11.expanded);
@@ -2895,6 +3194,7 @@ unittest {
     assert(b.expanded && changes == ["b+"]);
     // a handler that collapses all of another node while it gets the items of a batch: one layout for both
     b.newChild("b1", "B1"d);
+    tree.recreateRows();
     a.expandAll();
     nested = b;
     changes = null;
