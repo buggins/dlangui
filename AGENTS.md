@@ -85,6 +85,10 @@ DlangUI is a cross-platform GUI library for the D programming language.
   - Test-only imports go into the `unittest` block or the test helper that uses them (a helper class or struct can
     import inside its body; an attribute can use `imported!"module".name`), not into a module-level
     `version (unittest)` block: non-test code that uses such an import passes `dub test` and breaks the release build.
+    Not as a base class: `class TestFont : imported!"dlangui.graphics.fonts".Font` in a module-level
+    `version (unittest)` block broke the `dub test -c console` link (undefined `jni` ModuleInfo, from the android
+    modules) while `dub test` passed (#1350); put such helpers into a struct that imports in its body (tree.d
+    `TreeTestFonts`; the struct can stay in a `version (unittest)` block: only where the import goes matters).
   - A comment directly above every `@trusted` says why it is safe (see the `@safe` notes under CI).
 - `AGENTS.md` is tracked (since 2026-11-28; untracked before). `AGENTS.local.md`, `PLAN.md`, `BACKLOG.md` and
   `WORDWRAP.md` are local files (`.git/info/exclude`): never commit them.
@@ -135,6 +139,11 @@ There are no GUI or integration tests. Testing tips:
   `forEachLineMatch`, `currentMatchIndex`, `nextMatchIndex`). Tests that need drawables swap in a temporary
   `_drawableCache`/`_imageCache` (resources.d tests, #1160); ImageCache doesn't exist in console builds.
   `SourceEdit` crashes already in its constructor (checked for #1291); test `EditableContent` directly.
+  Widgets that only measure and draw text work with a test font manager: tree.d tests set `FontManager.instance` to
+  `TreeTestFonts.TestFontManager` (fixed metrics, no glyphs) and lay out and draw `TreeItemWidget` and the
+  adapter-mode tree into a `ColorDrawBuf` (#1347, #1350). They return first if a font manager is already set
+  (`if (FontManager.instance !is null) return;`: it would leak; check that the test runs to its end, see above) and
+  reset it to null at scope end.
 - `EditableContent` file tests (#1276-#1294): `version(unittest)` hooks `EditableContent.testHookAfterRead`
   (called after each read in `load()`; change the file there, or throw `ErrnoException`/`Exception` to reach the
   error paths) and `dlangui.core.files.safeWriteTestHook` (throw to simulate a failed save). Set a throwing hook
@@ -214,7 +223,9 @@ There are no GUI or integration tests. Testing tips:
     buttons; in dmledit they did): press a dialog's default button with a posted Enter, move the focus with Tab; for
     message bar buttons add a temporary key hook to the editor in the Windows copy (e.g. F9/F11/F12 ->
     `onMessageAction(bar, externalChangeActions(_externalChangeShown)[i])`). Typing with .NET `SendKeys` (it
-    activates our window) can't send Ctrl+letter (Ctrl+S/F/H/R): use menus; `^{END}` works.
+    activates our window) can't send Ctrl+letter (Ctrl+S/F/H/R): use menus; `^{END}` works. Posted double clicks
+    are unreliable when a repaint happens between the two clicks (tree in widget mode, #1334, #1350): use a click
+    and a posted Enter, or the expander.
   - Window activation without touching other windows: post `WM_ACTIVATE` with wParam 0, then 1; it runs
     focus-triggered code such as the EditBox external change check.
   - A window screenshot (`PrintWindow`) paints the window: it can show a change that was never drawn on screen
@@ -424,7 +435,7 @@ Widget catalog, by module:
 | `srcedit.d` | SourceEdit (code editor) |
 | `lists.d` | ListWidget, StringListWidget, ListAdapter family |
 | `grid.d` | GridWidgetBase, StringGridWidget, adapters |
-| `tree.d` | TreeWidget, TreeItem |
+| `tree.d` | TreeWidget, TreeItem; adapter mode for large trees (TreeAdapter, TreeItemsAdapter; rows from `core/treerows.d` TreeRowMap; #1347, #1350) |
 | `tabs.d` | TabWidget, TabControl, TabHost |
 | `menu.d` | MainMenu, PopupMenu, MenuItem |
 | `combobox.d` | ComboBox, ComboEdit, IconTextComboBox |
