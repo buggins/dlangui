@@ -69,7 +69,7 @@ Authors:   Vadim Lopatin, coolreader.org@gmail.com
 */
 module dlangui.widgets.tree;
 
-import dlangui.core.treerows : TreeNode;
+import dlangui.core.treerows : TreeNode, TreeRowMap;
 import dlangui.widgets.widget;
 import dlangui.widgets.controls;
 import dlangui.widgets.scroll;
@@ -295,8 +295,10 @@ class TreeItem : TreeNode {
     /// the tree widget refreshes its rows (expanders, visibility of children) also when expand() or collapse() is
     /// called directly (#1334); the expandedChange signal is for toggles (toggleExpand) and expandAll()/collapseAll()
     protected void onExpandedStateChanged() {
-        if (auto r = root)
+        if (auto r = root) {
+            r.onRowsChange(this);
             r.onStateChange();
+        }
     }
     /// expand this node, all nodes below it (also below already expanded ones) and its parents; the tree is notified
     /// once, the expandedChange signal gets each changed item (#1336: a layout per folder made this slow for large
@@ -544,6 +546,12 @@ interface OnTreeItemChangeListener {
     void onTreeItemChange(TreeItems source, TreeItem item, bool sizeChanged);
 }
 
+/// an item was expanded or collapsed: the rows below it change (#1350); also for `expand()`/`collapse()` called
+/// directly and for each item `expandAll()`/`collapseAll()` changed
+interface OnTreeRowsChangeListener {
+    void onTreeRowsChange(TreeItems source, TreeItem item);
+}
+
 class TreeItems : TreeItem {
     // signal handler OnTreeContentChangeListener
     Listener!OnTreeContentChangeListener contentListener;
@@ -551,6 +559,7 @@ class TreeItems : TreeItem {
     Listener!OnTreeSelectionChangeListener selectionListener;
     Listener!OnTreeExpandedStateListener expandListener;
     Listener!OnTreeItemChangeListener itemChangeListener;
+    Listener!OnTreeRowsChangeListener rowsChangeListener;
 
     protected TreeItemMark[] _markDefs;
     /// definitions of item marks: overlay icons drawn on item icons for set TreeItem.marks flags
@@ -580,11 +589,19 @@ class TreeItems : TreeItem {
             bool outer = _expandedStatesChanging; // a listener may expand or collapse all, too
             _expandedStatesChanging = true;
             scope(exit) _expandedStatesChanging = outer;
-            if (expandListener.assigned)
-                foreach (item; changed)
+            foreach (item; changed) {
+                onRowsChange(item);
+                if (expandListener.assigned)
                     expandListener(this, item);
+            }
         }
         onStateChange();
+    }
+
+    /// called by items when they were expanded or collapsed (#1350)
+    void onRowsChange(TreeItem item) {
+        if (rowsChangeListener.assigned)
+            rowsChangeListener(this, item);
     }
 
     /// called by items when text, icon or marks change
@@ -1145,6 +1162,8 @@ interface TreeAdapter {
     /// the measured size of the row of `node` (`WRAP_CONTENT`), without the states of `rowWidget()`; with
     /// `uniformRowHeight` the height of every row is the first measured one
     Point rowSize(TreeNode node, int depth);
+    /// true if the point (`x`, `y`) is on the expand/collapse arrow of the row of `node`, laid out at `row` (#1350)
+    bool expanderAt(TreeNode node, int depth, Rect row, int x, int y);
     /// true if all rows are as high as the first measured one
     @property bool uniformRowHeight();
     /// theme, language or DPI changed: the reused widgets are updated or created again, measured heights dropped
@@ -1207,6 +1226,13 @@ class TreeItemsAdapter : TreeAdapter {
         return Point(w.measuredWidth, _rowHeight);
     }
 
+    override bool expanderAt(TreeNode node, int depth, Rect row, int x, int y) {
+        TreeItemWidget w = bound(node);
+        w.measure(row.width, row.height);
+        w.layout(row);
+        return w._expander && w._expander.visibility == Visibility.Visible && w._expander.pos.isPointInside(x, y);
+    }
+
     override @property bool uniformRowHeight() { return _uniformRowHeight; }
     /// all rows as high as the first measured one (default), or each row measured
     @property TreeItemsAdapter uniformRowHeight(bool uniform) {
@@ -1225,8 +1251,217 @@ class TreeItemsAdapter : TreeAdapter {
     }
 }
 
+/**
+    The content of a tree in adapter mode (#1350): draws the rows that cross the clip rectangle with the adapter's
+    widget, and handles the input of all rows (the reused widget gets none).
+*/
+class TreeRowsWidget : Widget {
+    protected TreeWidgetBase _treeWidget;
+    protected TreeNode _hoverNode; // reset when children change: the nodes may be destroyed
+    protected TreeNode _pressedNode;
+    protected bool _pressedOnExpander;
+    protected TreeNode _lastClickNode;
+    protected long _lastClickTime;
+
+    this(TreeWidgetBase treeWidget) {
+        super("TREE_ROWS");
+        _treeWidget = treeWidget;
+        focusable = true;
+        trackHover = true;
+    }
+
+    /// row at a y coordinate of the window, -1 if none
+    ptrdiff_t rowAt(int y) {
+        TreeRowMap rows = _treeWidget.rowMap;
+        int h = _treeWidget._rowHeight;
+        if (!rows || h <= 0 || y < _pos.top)
+            return -1;
+        size_t r = (y - _pos.top) / h;
+        return r < rows.rowCount ? cast(ptrdiff_t)r : -1;
+    }
+
+    /// rectangle of a row, in window coordinates
+    Rect rowRect(size_t row) {
+        int h = _treeWidget._rowHeight;
+        int top = _pos.top + cast(int)row * h;
+        return Rect(_pos.left, top, _pos.right, top + h);
+    }
+
+    /// the state a row is drawn with: Selected, Focused (selected while the tree has the focus), Hovered, Pressed
+    uint rowState(TreeNode node) {
+        uint s = 0;
+        TreeItems items = _treeWidget._tree;
+        if (items && TreeRowMap.nodeKey(node) is cast(void*)items.selectedItem) {
+            s |= State.Selected;
+            if (state & State.Focused)
+                s |= State.Focused;
+        }
+        if (node is _hoverNode)
+            s |= State.Hovered;
+        if (node is _pressedNode)
+            s |= State.Pressed;
+        return s;
+    }
+
+    /// forget the rows under the mouse: the rows change (their nodes may be destroyed)
+    void resetMouseRows() {
+        _hoverNode = null;
+        _pressedNode = null;
+        _lastClickNode = null;
+        tooltipText = null;
+    }
+
+    override void measure(int parentWidth, int parentHeight) {
+        _treeWidget.updateRows();
+        TreeRowMap rows = _treeWidget.rowMap;
+        int w = rows ? rows.maxRowWidth : 0;
+        int h = rows ? cast(int)rows.rowCount * _treeWidget._rowHeight : 0;
+        measuredContent(parentWidth, parentHeight, w, h);
+    }
+
+    // no background and focus frame: the rows show the focus
+    override void onDraw(DrawBuf buf) {
+        _needDraw = false; // as Widget.onDraw(): else the window redraws after every event
+        if (visibility != Visibility.Visible)
+            return;
+        _treeWidget.updateRows();
+        TreeRowMap rows = _treeWidget.rowMap;
+        TreeAdapter adapter = _treeWidget.adapter;
+        int h = _treeWidget._rowHeight;
+        if (!rows || !adapter || h <= 0 || !rows.rowCount)
+            return;
+        Rect clip = buf.clipRect;
+        if (!clip.intersect(_pos))
+            return;
+        size_t first = (clip.top - _pos.top) / h;
+        size_t last = (clip.bottom - _pos.top + h - 1) / h; // exclusive
+        if (last > rows.rowCount)
+            last = rows.rowCount;
+        foreach (r; first .. last) {
+            TreeNode node = rows.node(r);
+            Widget w = adapter.rowWidget(node, rows.depth(r), rowState(node));
+            Rect rc = rowRect(r);
+            w.measure(rc.width, rc.height);
+            w.layout(rc);
+            w.onDraw(buf);
+        }
+    }
+
+    protected void setHoverNode(TreeNode node, ptrdiff_t row) {
+        if (node is _hoverNode)
+            return;
+        _hoverNode = node;
+        updateTooltip(row);
+        invalidate();
+    }
+
+    /// the tooltip of the hovered row (its marks), at `row` (-1: looked up); again when its item changes
+    void updateTooltip(ptrdiff_t row = -1) {
+        dstring tip;
+        TreeRowMap rows = _treeWidget.rowMap;
+        if (_hoverNode && rows) {
+            if (row < 0)
+                row = rows.rowOf(_hoverNode);
+            if (row >= 0)
+                tip = _treeWidget.adapter.rowWidget(_hoverNode, rows.depth(row), 0).tooltipText;
+        }
+        tooltipText = tip;
+    }
+
+    override bool onMouseEvent(MouseEvent event) {
+        TreeAdapter adapter = _treeWidget.adapter;
+        TreeItems items = _treeWidget._tree;
+        if (!adapter || !items)
+            return false;
+        // the rows as drawn: changes are applied when they are laid out. After a change of children they may show
+        // destroyed items: no row gets input until then (as in item mode, #1337)
+        TreeRowMap rows = _treeWidget.rowMap;
+        ptrdiff_t row = _treeWidget._rowsNeedRebuild ? -1 : rowAt(event.y);
+        TreeNode node = row >= 0 ? rows.node(row) : null;
+        TreeItem item = cast(TreeItem)node;
+        switch (event.action) with (MouseAction) {
+            case Move:
+                setHoverNode(node, row);
+                if (!event.hasModifiers && hasTooltip)
+                    scheduleTooltip(200);
+                return true;
+            case Leave:
+            case FocusOut:
+            case Cancel:
+                if (_hoverNode || _pressedNode)
+                    invalidate();
+                _hoverNode = null;
+                _pressedNode = null;
+                return true;
+            case ButtonDown:
+                if (event.button == MouseButton.Left) {
+                    setFocus();
+                    _pressedNode = node;
+                    _pressedOnExpander = node && adapter.expanderAt(node, rows.depth(row), rowRect(row), event.x, event.y);
+                    invalidate();
+                    return true;
+                }
+                if (event.button == MouseButton.Right && item) {
+                    MenuItem menu = _treeWidget.onTreeItemPopupMenu(items, item);
+                    if (menu && window) {
+                        PopupMenu popupMenu = new PopupMenu(menu);
+                        PopupWidget popup = window.showPopup(popupMenu, this, PopupAlign.Point | PopupAlign.Right, event.x, event.y);
+                        popup.flags = PopupFlags.CloseOnClickOutside;
+                    }
+                    return true;
+                }
+                return false;
+            case ButtonUp:
+                if (event.button != MouseButton.Left)
+                    return false;
+                TreeNode pressed = _pressedNode;
+                _pressedNode = null;
+                invalidate();
+                if (!item || node !is pressed)
+                    return true; // a click: down and up on the same row
+                if (_pressedOnExpander) {
+                    if (adapter.expanderAt(node, rows.depth(row), rowRect(row), event.x, event.y)) {
+                        items.selectItem(item);
+                        items.toggleExpand(item);
+                    }
+                    return true;
+                }
+                long ts = currentTimeMillis();
+                bool doubleClick = node is _lastClickNode && ts - _lastClickTime < DOUBLE_CLICK_TIME_MS;
+                _lastClickNode = node;
+                _lastClickTime = ts;
+                items.selectItem(item);
+                if (doubleClick) {
+                    if (item.hasChildren)
+                        items.toggleExpand(item);
+                    else
+                        items.activateItem(item);
+                }
+                return true;
+            default:
+                return false; // the wheel scrolls the tree
+        }
+    }
+
+    override bool onKeyEvent(KeyEvent event) {
+        if (_treeWidget.onKey(this, event))
+            return true;
+        if (event.action == KeyAction.KeyDown && (event.keyCode == KeyCode.SPACE || event.keyCode == KeyCode.RETURN)) {
+            TreeItems items = _treeWidget._tree;
+            if (TreeItem item = items ? items.selectedItem : null) {
+                if (item.hasChildren)
+                    items.toggleExpand(item);
+                else
+                    items.activateItem(item);
+            }
+            return true;
+        }
+        return super.onKeyEvent(event);
+    }
+}
+
 /// Abstract tree widget
-class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateChangeListener, OnTreeSelectionChangeListener, OnTreeExpandedStateListener, OnTreeItemChangeListener, OnKeyHandler {
+class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateChangeListener, OnTreeSelectionChangeListener, OnTreeExpandedStateListener, OnTreeItemChangeListener, OnTreeRowsChangeListener, OnKeyHandler {
 
     protected TreeItems _tree;
 
@@ -1239,6 +1474,116 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
 
     protected bool _needUpdateWidgets;
     protected bool _needUpdateWidgetStates;
+
+    // adapter mode (#1350)
+    protected TreeAdapter _adapter;
+    protected TreeRowMap _rowMap;
+    protected TreeNode[] _pendingRowUpdates; // expanded or collapsed since the last update of the rows
+    /// more pending updates than this: the rows are rebuilt instead
+    enum MAX_PENDING_ROW_UPDATES = 1024;
+    protected bool _rowsNeedRebuild; // children changed (or many pending updates): rebuilt, keeping the widths of the rows that stay
+    protected bool _rowsNeedMeasure; // all rows measured again (theme)
+    protected bool _measuredCanCollapseTopLevel; // as when the rows were measured: indentation and expanders
+    protected TreeItemMark[] _measuredMarkDefs; // ditto, a copy: console labels show the marks
+    // the items whose rows were measured as selected and as default (their style may change the size); addresses
+    // only, never dereferenced: compared with TreeRowMap keys
+    protected void* _measuredSelected;
+    protected void* _measuredDefault;
+    protected int _rowHeight; // of the first row measured after all rows were measured; 0: not measured
+
+    /// the adapter that draws the rows (#1350), null (default) for a widget per item
+    @property TreeAdapter adapter() { return _adapter; }
+    /**
+        Draw the rows with an adapter instead of a widget per item (#1350): for large trees; null for a widget per
+        item again. The tree owns the adapter. In adapter mode `createItemWidget()` is not used and
+        `findItemWidget()` returns null. All rows are as high as the first measured row (rows of different heights:
+        #1332 phase 4).
+    */
+    @property TreeWidgetBase adapter(TreeAdapter newAdapter) {
+        if (newAdapter is _adapter)
+            return this;
+        TreeAdapter old = _adapter;
+        _adapter = newAdapter;
+        _pendingRowUpdates = null;
+        _itemToShow = null;
+        if (newAdapter) {
+            contentWidget = new TreeRowsWidget(this); // destroys the item widgets
+            _rowMap = new TreeRowMap(null, &measureRow);
+            _rowHeight = 0;
+            _needUpdateWidgets = false;
+            _needUpdateWidgetStates = false;
+        } else {
+            contentWidget = new VerticalLayout("TREE_CONTENT");
+            _rowMap = null;
+            _needUpdateWidgets = true;
+            _needUpdateWidgetStates = true;
+        }
+        if (old)
+            destroy(old);
+        requestLayout();
+        return this;
+    }
+
+    /// the visible rows in adapter mode, null without an adapter; call `updateRows()` before using them
+    @property TreeRowMap rowMap() { return _rowMap; }
+
+    /// the row width for TreeRowMap; the height is uniform: the first measured one (rows of different heights:
+    /// #1332 phase 4)
+    protected int measureRow(TreeNode node, int depth) {
+        Point sz = _adapter.rowSize(node, depth);
+        if (_rowHeight <= 0)
+            _rowHeight = sz.y;
+        return sz.x;
+    }
+
+    /// apply the changes since the last call to the rows (adapter mode)
+    void updateRows() {
+        if (!_rowMap)
+            return;
+        // by value: the definitions may be changed in place and set again
+        if (_tree.canCollapseTopLevel() != _measuredCanCollapseTopLevel || _tree.markDefs != _measuredMarkDefs) {
+            _measuredCanCollapseTopLevel = _tree.canCollapseTopLevel();
+            _measuredMarkDefs = _tree.markDefs.dup;
+            _rowsNeedMeasure = true;
+        }
+        bool measuredAll = _rowMap.root !is _tree || _rowsNeedMeasure;
+        if (measuredAll) {
+            _rowHeight = 0; // from the first measured row
+            if (_rowMap.root !is _tree)
+                _rowMap.root = _tree; // builds and measures all rows
+            else
+                _rowMap.rebuild();
+        } else if (_rowsNeedRebuild) {
+            _rowMap.rebuild(true);
+        } else if (_pendingRowUpdates.length) {
+            _rowMap.update(_pendingRowUpdates);
+        }
+        _rowsNeedMeasure = false;
+        _rowsNeedRebuild = false;
+        _pendingRowUpdates = null;
+        // rows are measured with the selected and default styles of their items: measure the rows that got or lost one
+        void* selected = cast(void*)_tree.selectedItem; // may be destroyed (TreeItems.setDefaultItem() is kept): no dereference
+        void* def = cast(void*)_tree.defaultItem;
+        if (!measuredAll) {
+            if (selected !is _measuredSelected) {
+                measureRowAgain(_measuredSelected);
+                measureRowAgain(selected);
+            }
+            if (def !is _measuredDefault) {
+                measureRowAgain(_measuredDefault);
+                measureRowAgain(def);
+            }
+        }
+        _measuredSelected = selected;
+        _measuredDefault = def;
+    }
+
+    // the row of the node with this key, if it is a row (then the node is alive: it is in the tree)
+    private void measureRowAgain(void* key) {
+        ptrdiff_t r = _rowMap.rowOfKey(key);
+        if (r >= 0)
+            _rowMap.updateWidth(_rowMap.node(r));
+    }
 
     protected bool _noCollapseForSingleTopLevelItem;
     @property bool noCollapseForSingleTopLevelItem() {
@@ -1271,6 +1616,7 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
         _tree.selectionListener = this;
         _tree.expandListener = this;
         _tree.itemChangeListener = this;
+        _tree.rowsChangeListener = this;
 
         _needUpdateWidgets = true;
         _needUpdateWidgetStates = true;
@@ -1298,6 +1644,12 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
 
     ~this() {
         if (inGCFinalizer()) return; // finalized by the GC: a leak, touch nothing (#975)
+        _rowMap = null;
+        _pendingRowUpdates = null;
+        if (_adapter) {
+            destroy(_adapter);
+            _adapter = null;
+        }
         if (_tree) {
             destroy(_tree);
             _tree = null;
@@ -1335,6 +1687,10 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
     }
 
     protected void updateWidgets() {
+        if (_adapter) {
+            _needUpdateWidgets = false; // no item widgets: the rows are updated from the notifications
+            return;
+        }
         _contentWidget.removeAllChildren();
         addWidgets(_tree);
         _needUpdateWidgets = false;
@@ -1349,6 +1705,10 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
     }
 
     protected void updateWidgetStates() {
+        if (_adapter) {
+            _needUpdateWidgetStates = false; // drawn with the states of the moment
+            return;
+        }
         for (int i = 0; i < _contentWidget.childCount; i++) {
             TreeItemWidget child = cast(TreeItemWidget)_contentWidget.child(i);
             if (child)
@@ -1380,6 +1740,11 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
     override void onThemeChanged() {
         if (_needUpdateWidgets)
             updateWidgets();
+        if (_adapter) {
+            _adapter.onThemeChanged();
+            _rowsNeedMeasure = true;
+            requestLayout();
+        }
         super.onThemeChanged();
     }
 
@@ -1393,6 +1758,7 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
             updateWidgets();
         if (_needUpdateWidgetStates)
             updateWidgetStates();
+        updateRows(); // adapter mode; the rows widget measures the content
         return super.fullContentSize();
         //_contentWidget.measure(SIZE_UNSPECIFIED, SIZE_UNSPECIFIED);
         //return Point(_contentWidget.measuredWidth,_contentWidget.measuredHeight);
@@ -1412,6 +1778,15 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
 
     /// listener
     override void onTreeContentChange(TreeItems source) {
+        if (_adapter) {
+            // the removed items may be destroyed: no pending update or mouse row may refer to them
+            _rowsNeedRebuild = true;
+            _pendingRowUpdates = null;
+            if (auto rows = cast(TreeRowsWidget)_contentWidget)
+                rows.resetMouseRows();
+            requestLayout();
+            return;
+        }
         _needUpdateWidgets = true;
         requestLayout();
         //updateScrollBars();
@@ -1432,8 +1807,37 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
         //updateScrollBars();
     }
 
+    /// adapter mode: the rows below an expanded or collapsed item are updated before they are used next (#1350)
+    override void onTreeRowsChange(TreeItems source, TreeItem item) {
+        if (!_adapter || _rowsNeedRebuild)
+            return;
+        if (_pendingRowUpdates.length < MAX_PENDING_ROW_UPDATES) {
+            _pendingRowUpdates ~= item;
+        } else {
+            // e.g. many changes while the tree is not laid out (hidden): one rebuild, not a growing list
+            _rowsNeedRebuild = true;
+            _pendingRowUpdates = null;
+        }
+    }
+
     /// a single item's text, icon or marks changed: update only its widget
     override void onTreeItemChange(TreeItems source, TreeItem item, bool sizeChanged) {
+        if (_adapter) {
+            // measured again also without sizeChanged: console labels show the marks
+            auto rows = cast(TreeRowsWidget)_contentWidget;
+            if (rows && rows._hoverNode && TreeRowMap.nodeKey(rows._hoverNode) is cast(void*)item)
+                rows.updateTooltip(); // the marks
+            if (_rowMap && _rowMap.root is _tree) {
+                int oldMax = _rowMap.maxRowWidth;
+                _rowMap.updateWidth(item);
+                if (_rowMap.maxRowWidth != oldMax) {
+                    requestLayout();
+                    return;
+                }
+            }
+            invalidate();
+            return;
+        }
         if (_needUpdateWidgets)
             return; // widgets will be recreated anyway
         for (int i = 0; i < _contentWidget.childCount; i++) {
@@ -1462,7 +1866,7 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
     /// the row of an item, with pending row states applied; null while the rows wait to be recreated after a content
     /// change (they are recreated in the next layout, not here: this runs from input handlers of the rows, #1337)
     TreeItemWidget findItemWidget(TreeItem item) {
-        if (_needUpdateWidgets)
+        if (_needUpdateWidgets || _adapter)
             return null;
         if (_needUpdateWidgetStates)
             updateWidgetStates();
@@ -1490,6 +1894,20 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
     /// layout, without focusing it: the focus may be elsewhere by then (#1337: e.g. the selection restored right after
     /// a reload). A later request replaces a waiting one; no item (a cleared selection) drops it.
     protected void showItem(TreeItem item, bool focus) {
+        if (_adapter) {
+            // adapter mode (#1350): the rows widget has the focus; the scroll waits for a pending layout
+            _itemToShow = null;
+            if (!item)
+                return;
+            if (focus)
+                _contentWidget.setFocus();
+            if (needLayout) {
+                _itemToShow = item;
+                return;
+            }
+            scrollToRow(item);
+            return;
+        }
         if (!item || !_needUpdateWidgets)
             _itemToShow = null;
         if (!item)
@@ -1505,6 +1923,16 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
                 widget.setFocus();
             makeWidgetVisible(widget, false, true);
         }
+    }
+
+    /// adapter mode: scroll to the row of an item, if it has one (#1350)
+    protected void scrollToRow(TreeItem item) {
+        updateRows();
+        ptrdiff_t r = _rowMap.rowOf(item);
+        if (r < 0 || _rowHeight <= 0)
+            return;
+        int top = cast(int)r * _rowHeight;
+        makeRectVisible(Rect(0, top, _rowMap.maxRowWidth, top + _rowHeight), false, true);
     }
 
     void clearSelection() {
@@ -1657,47 +2085,54 @@ unittest {
     assert(!tree.needsUpdate && tree.itemWidgets.length == 0);
 }
 
+version (unittest) {
+    // TreeItemWidget measures its text, and unittests have no FontManager.instance: one test font for every request
+    // (in a struct, for the import: an imported!"dlangui.graphics.fonts" base class breaks the console test link)
+    private struct TreeTestFonts {
+        import dlangui.graphics.fonts : Font, FontManager, FontRef, FontList, FontFamily, FontFaceProps, Glyph;
+        import dlangui.core.logger : inGCFinalizer;
+        static class TestFont : Font {
+            static int fontSize = 12;
+            override @property int size() { return fontSize; }
+            override @property int height() { return 14; }
+            override @property int weight() { return 400; }
+            override @property int baseline() { return 12; }
+            override @property bool italic() { return false; }
+            override @property string face() { return "Test"; }
+            override @property FontFamily family() { return FontFamily.SansSerif; }
+            override @property bool isNull() { return false; }
+            override Glyph * getCharGlyph(dchar ch, bool withImage = true) { return null; }
+            override void checkpoint() {}
+            override void cleanup() {}
+            override void clearGlyphCache() {}
+        }
+        static class TestFontManager : FontManager {
+            FontList _fonts;
+            ~this() {
+                if (inGCFinalizer()) return;
+                releaseFallbackFonts();
+                _fonts.clear();
+            }
+            override ref FontRef getFont(int size, int weight, bool italic, FontFamily family, string face) {
+                if (_fonts.length)
+                    return _fonts.get(0);
+                return _fonts.add(new TestFont);
+            }
+            override FontFaceProps[] getFaces() { return [FontFaceProps("Test", FontFamily.SansSerif)]; }
+            override void checkpoint() {}
+            override protected void forEachFontList(scope void delegate(ref FontList list) callback) { callback(_fonts); }
+        }
+    }
+}
+
 /// TreeItemWidget.onThemeChanged() refreshes the label: the text of a resource id changes with the language without
 /// a notification (#1334; before, any invalidate() recreated the widgets)
 unittest {
     import dlangui.widgets.styles : useTestTheme;
-    import dlangui.graphics.fonts : Font, FontManager, FontRef, FontList, FontFamily, FontFaceProps, Glyph;
-    import dlangui.core.logger : inGCFinalizer;
-    static class TestFont : Font {
-        static int fontSize = 12;
-        override @property int size() { return fontSize; }
-        override @property int height() { return 14; }
-        override @property int weight() { return 400; }
-        override @property int baseline() { return 12; }
-        override @property bool italic() { return false; }
-        override @property string face() { return "Test"; }
-        override @property FontFamily family() { return FontFamily.SansSerif; }
-        override @property bool isNull() { return false; }
-        override Glyph * getCharGlyph(dchar ch, bool withImage = true) { return null; }
-        override void checkpoint() {}
-        override void cleanup() {}
-        override void clearGlyphCache() {}
-    }
-    // one font for every request
-    static class TestFontManager : FontManager {
-        FontList _fonts;
-        ~this() {
-            if (inGCFinalizer()) return;
-            releaseFallbackFonts();
-            _fonts.clear();
-        }
-        override ref FontRef getFont(int size, int weight, bool italic, FontFamily family, string face) {
-            if (_fonts.length)
-                return _fonts.get(0);
-            return _fonts.add(new TestFont);
-        }
-        override FontFaceProps[] getFaces() { return [FontFaceProps("Test", FontFamily.SansSerif)]; }
-        override void checkpoint() {}
-        override protected void forEachFontList(scope void delegate(ref FontList list) callback) { callback(_fonts); }
-    }
+    import dlangui.graphics.fonts : FontManager;
     if (FontManager.instance !is null)
         return; // the test needs its own font manager
-    FontManager.instance = new TestFontManager;
+    FontManager.instance = new TreeTestFonts.TestFontManager;
     scope(exit) FontManager.instance = null;
     auto _ = useTestTheme();
     auto items = new TreeItems;
@@ -1717,8 +2152,8 @@ unittest {
         assert(w1._tabWidth == 9); // level 1 below the top: 3/4 of 12
     else
         assert(w1._tabWidth == CONSOLE_TREE_LEVEL_INDENT); // whole cells: 3/4 of a one-cell font would be 0 (#1335)
-    TestFont.fontSize = 24;
-    scope(exit) TestFont.fontSize = 12;
+    TreeTestFonts.TestFont.fontSize = 24;
+    scope(exit) TreeTestFonts.TestFont.fontSize = 12;
     w1.onThemeChanged();
     static if (BACKEND_GUI)
         assert(w1._tabWidth == 18);
@@ -1994,6 +2429,340 @@ unittest {
     other.clear();
     adapter.onThemeChanged();
     assert(adapter.rowWidget(s2, 1, 0).id == "s2" && adapter.created == 3);
+}
+
+/// adapter mode (#1350): the rows come from a TreeRowMap updated from the notifications, the adapter draws the rows
+/// on screen, and the tree handles the input of all rows
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    import dlangui.graphics.fonts : FontManager;
+    import dlangui.graphics.drawbuf : ColorDrawBuf;
+    if (FontManager.instance !is null)
+        return; // the test needs its own font manager
+    FontManager.instance = new TreeTestFonts.TestFontManager;
+    scope(exit) FontManager.instance = null;
+    auto _ = useTestTheme();
+
+    // records the rows drawn and measured
+    static class RecordingAdapter : TreeItemsAdapter {
+        string[] drawn;
+        uint[] drawnStates;
+        string[] measured;
+        string tallId; // a row higher than the others
+        // the arrow images are not in the drawable cache of unittests: an expander of a fixed size
+        override protected TreeItemWidget bound(TreeNode node) {
+            TreeItemWidget w = super.bound(node);
+            if (w._expander)
+                w._expander.minWidth(10).minHeight(10);
+            return w;
+        }
+        override Widget rowWidget(TreeNode node, int depth, uint state) {
+            drawn ~= (cast(TreeItem)node).id;
+            drawnStates ~= state;
+            return super.rowWidget(node, depth, state);
+        }
+        override Point rowSize(TreeNode node, int depth) {
+            measured ~= (cast(TreeItem)node).id;
+            Point sz = super.rowSize(node, depth);
+            if ((cast(TreeItem)node).id == tallId)
+                sz.y += 7;
+            return sz;
+        }
+    }
+    static class TestTree : TreeWidget {
+        this() { super("adapter_tree", ScrollBarMode.Invisible, ScrollBarMode.Invisible); } // scrollbars load images
+        @property TreeRowsWidget rows() { return cast(TreeRowsWidget)_contentWidget; }
+        void layoutRows() { layoutContent(); }
+        string[] rowIds() {
+            updateRows();
+            string[] res;
+            foreach (i; 0 .. rowMap.rowCount)
+                res ~= (cast(TreeItem)rowMap.node(i)).id;
+            return res;
+        }
+    }
+    auto tree = new TestTree;
+    scope(exit) destroy(tree);
+    TreeItem a = tree.items.newChild("a", "A"d);
+    TreeItem a1 = a.newChild("a1", "A1"d);
+    TreeItem a2 = a.newChild("a2", "A2"d);
+    a2.newChild("a21", "A21"d);
+    TreeItem b = tree.items.newChild("b", "B"d);
+    TreeItem c = tree.items.newChild("c", "C"d);
+    foreach (i; 1 .. 4)
+        c.newChild("c" ~ cast(char)('0' + i), "C"d);
+    assert(tree.adapter is null && tree.rowMap is null);
+    auto adapter = new RecordingAdapter;
+    tree.adapter = adapter;
+    assert(tree.adapter is adapter && tree.rows !is null && tree.findItemWidget(a) is null);
+    assert(adapter.measured.length == 0); // measured when used
+    string[] all = ["a", "a1", "a2", "a21", "b", "c", "c1", "c2", "c3"];
+    assert(tree.rowIds == all && adapter.measured == all); // each row measured once
+    int h = tree._rowHeight;
+    assert(h > 0 && adapter.rowSize(b, 0).y == h);
+    adapter.measured = null;
+
+    // the content: the widest row x the rows; laid out for 4 rows
+    tree.rows.measure(SIZE_UNSPECIFIED, SIZE_UNSPECIFIED);
+    assert(tree.rows.measuredWidth == tree.rowMap.maxRowWidth && tree.rows.measuredHeight == 9 * h);
+    tree.layout(Rect(0, 0, 300, 4 * h));
+    tree.layoutRows();
+    Rect rp = tree.rows.pos;
+    assert(rp.top == tree.clientRect.top && rp.height == 9 * h);
+    assert(tree.rows.rowRect(2) == Rect(rp.left, rp.top + 2 * h, rp.right, rp.top + 3 * h));
+    assert(tree.rows.rowAt(rp.top + 2 * h) == 2 && tree.rows.rowAt(rp.top + 2 * h - 1) == 1);
+    assert(tree.rows.rowAt(rp.top - 1) == -1 && tree.rows.rowAt(rp.top + 9 * h) == -1);
+
+    // only the rows that cross the clip rectangle are drawn, with the tree's states
+    auto buf = new ColorDrawBuf(300, 10 * h);
+    scope(exit) destroy(buf);
+    void draw(int top, int bottom) {
+        adapter.drawn = null;
+        adapter.drawnStates = null;
+        buf.clipRect = Rect(0, top, 300, bottom);
+        tree.rows.onDraw(buf);
+    }
+    draw(rp.top + h + 1, rp.top + 3 * h - 1);
+    assert(adapter.drawn == ["a1", "a2"]);
+    assert(!tree.rows.needDraw); // else the window redraws after every event
+    tree.selectItem(a2, false);
+    draw(rp.top, rp.top + 4 * h);
+    assert(adapter.drawn == ["a", "a1", "a2", "a21"]);
+    assert(adapter.measured == ["a2"]); // measured with the selected style
+    adapter.measured = null;
+    assert(adapter.drawnStates == [0, 0, State.Selected, 0]); // not focused
+    tree.rows.setState(State.Focused);
+    tree.rows.onMouseEvent(new MouseEvent(MouseAction.Move, MouseButton.None, 0, 5, cast(short)(rp.top + h + 2)));
+    draw(rp.top, rp.top + 4 * h);
+    assert(adapter.drawnStates == [0, State.Hovered, State.Selected | State.Focused, 0]);
+    tree.rows.onMouseEvent(new MouseEvent(MouseAction.Leave, MouseButton.None, 0, 5, 5));
+    tree.rows.resetState(State.Focused);
+    assert(tree.rows.rowState(a1) == 0);
+
+    // expanded and collapsed: updated before the next use; only new rows are measured
+    a.collapse();
+    assert(tree.rowIds == ["a", "b", "c", "c1", "c2", "c3"] && adapter.measured.length == 0);
+    a.expand();
+    assert(tree.rowIds == all && adapter.measured == ["a1", "a2", "a21"]);
+    adapter.measured = null;
+    tree.items.toggleExpand(c);
+    assert(tree.rowIds == ["a", "a1", "a2", "a21", "b", "c"]);
+    a.collapseAll(); // a and a2
+    assert(tree.rowIds == ["a", "b", "c"]);
+    a.expandAll();
+    c.expandAll();
+    assert(tree.rowIds == all);
+    assert(adapter.measured == ["a1", "a2", "a21", "c1", "c2", "c3"]); // once each: a batch
+    adapter.measured = null;
+    // children added and removed: a rebuild that keeps the widths; a pending collapse is in the rebuild
+    a.collapse();
+    TreeItem b1 = b.newChild("b1", "B1"d);
+    assert(tree._pendingRowUpdates.length == 0);
+    assert(tree.rowIds == ["a", "b", "b1", "c", "c1", "c2", "c3"] && adapter.measured == ["b1"]);
+    adapter.measured = null;
+    a.expand();
+    a2.collapse(); // a child is expanded: not a row
+    c.removeChild("c2");
+    assert(tree.rowIds == ["a", "a1", "a2", "b", "b1", "c", "c1", "c3"] && adapter.measured == ["a1", "a2"]);
+    adapter.measured = null;
+    // clear(): the items are destroyed before the rows are rebuilt, and nothing refers to them after it
+    tree.rows.onMouseEvent(new MouseEvent(MouseAction.Move, MouseButton.None, 0, 5, cast(short)(rp.top + h + 2)));
+    assert(tree.rows._hoverNode is cast(TreeNode)a1);
+    a.collapse();
+    assert(tree._pendingRowUpdates.length == 1);
+    a.clear();
+    assert(tree.rows._hoverNode is null && tree._pendingRowUpdates.length == 0);
+    assert(tree.rowIds == ["a", "b", "b1", "c", "c1", "c3"] && adapter.measured.length == 0);
+    // the rows that got or lost the selected or default style are measured again, also after a rebuild
+    TreeItem oldC1 = c.child(0), oldC3 = c.child(1);
+    tree.selectItem(b1, false);
+    tree.items.setDefaultItem(oldC1);
+    assert(tree.rowIds.length == 6 && adapter.measured == ["b1", "c1"]);
+    adapter.measured = null;
+    tree.selectItem(oldC3, false);
+    c.newChild("c4", "C4"d);
+    assert(tree.rowIds.length == 7 && adapter.measured == ["c4", "b1", "c3"]);
+    adapter.measured = null;
+    tree.items.setDefaultItem(null);
+    c.removeChild("c4");
+    assert(tree.rowIds.length == 6 && adapter.measured == ["c1"]);
+    adapter.measured = null;
+    // many expand/collapse changes before the rows are used: a rebuild, not a growing list
+    foreach (i; 0 .. TreeWidgetBase.MAX_PENDING_ROW_UPDATES + 10) {
+        if (b.expanded)
+            b.collapse();
+        else
+            b.expand();
+    }
+    assert(tree._rowsNeedRebuild && tree._pendingRowUpdates.length == 0);
+    assert(tree.rowIds == ["a", "b", "b1", "c", "c1", "c3"] && adapter.measured.length == 0);
+    // rows are as high as the first measured row
+    adapter.tallId = "b1";
+    b1.text = "B1"d;
+    assert(adapter.measured == ["b1"] && tree._rowHeight == h);
+    adapter.measured = null;
+    adapter.tallId = "a";
+    tree.onThemeChanged();
+    assert(tree.rowIds.length == 6 && tree._rowHeight == h + 7);
+    adapter.tallId = null;
+    tree.onThemeChanged();
+    assert(tree.rowIds.length == 6 && tree._rowHeight == h);
+    adapter.measured = null;
+    // a text change: the row measured again, and the widest row
+    int maxw = tree.rowMap.maxRowWidth;
+    b1.text = "B1, a longer text than the others"d;
+    assert(adapter.measured == ["b1"] && tree.rowMap.maxRowWidth > maxw);
+    adapter.measured = null;
+    // a theme change, other marks: all rows measured again
+    assert(adapter._rowWidget !is null);
+    tree.onThemeChanged();
+    assert(adapter._rowWidget is null); // the adapter got it: created again with the new theme
+    assert(tree.rowIds.length == 6 && adapter.measured.length == 6);
+    adapter.measured = null;
+    TreeItemMark[] defs = [TreeItemMark(1, "emblem-modified", OverlayCorner.BottomRight, 0, "modified"d)];
+    tree.items.markDefs = defs;
+    assert(tree.rowIds.length == 6 && adapter.measured.length == 6);
+    adapter.measured = null;
+    defs[0].consoleChar = '*'; // changed in place and set again
+    tree.items.markDefs = defs;
+    assert(tree.rowIds.length == 6 && adapter.measured.length == 6);
+    adapter.measured = null;
+    // the top-level flag: all rows measured when it changes the indentation (a single top-level item)
+    tree.noCollapseForSingleTopLevelItem = true; // three top-level items: no change
+    assert(tree.rowIds.length == 6 && adapter.measured.length == 0);
+    tree.items.removeChild("b");
+    tree.items.removeChild("c");
+    assert(tree.rowIds == ["a"] && adapter.measured == ["a"]);
+    adapter.measured = null;
+    tree.noCollapseForSingleTopLevelItem = false; // the indentation again
+    assert(tree.rowIds == ["a"] && adapter.measured == ["a"]);
+    adapter.measured = null;
+    b = tree.items.newChild("b", "B"d);
+    b1 = b.newChild("b1", "B1"d);
+    c = tree.items.newChild("c", "C"d);
+    TreeItem c1 = c.newChild("c1", "C1"d);
+    assert(tree.rowIds == ["a", "b", "b1", "c", "c1"] && adapter.measured == ["b", "b1", "c", "c1"]);
+    adapter.measured = null;
+
+    // mouse: a click selects (down and up on the same row), a double click toggles a folder or activates a leaf
+    tree.layout(Rect(0, 0, 300, 4 * h));
+    tree.layoutRows();
+    rp = tree.rows.pos;
+    short rowY(size_t r) { return cast(short)(rp.top + r * h + h / 2); }
+    void mouse(MouseAction action, MouseButton button, short x, short y) {
+        tree.rows.onMouseEvent(new MouseEvent(action, button, 0, x, y));
+    }
+    void click(short x, short y) {
+        mouse(MouseAction.ButtonDown, MouseButton.Left, x, y);
+        mouse(MouseAction.ButtonUp, MouseButton.Left, x, y);
+    }
+    int activations;
+    TreeItem activated;
+    tree.selectionChange = delegate(TreeItems source, TreeItem item, bool act) {
+        if (act) {
+            activations++;
+            activated = item;
+        }
+    };
+    short tx = cast(short)(rp.right - 5); // on the text side of the rows
+    tree.clearSelection();
+    mouse(MouseAction.ButtonDown, MouseButton.Left, tx, rowY(1));
+    assert(tree.items.selectedItem is null); // a press doesn't select
+    assert(tree.rows.rowState(b) == State.Pressed);
+    mouse(MouseAction.ButtonUp, MouseButton.Left, tx, rowY(2)); // released on another row: no click
+    assert(tree.items.selectedItem is null && tree.rows.rowState(b) == 0);
+    click(tx, rowY(1));
+    assert(tree.items.selectedItem is b && b.expanded);
+    click(tx, rowY(1)); // double click on a folder
+    assert(!b.expanded && activations == 0);
+    assert(tree.rowIds == ["a", "b", "c", "c1"]);
+    click(tx, rowY(3));
+    click(tx, rowY(3)); // double click on a leaf
+    assert(activations == 1 && activated is c1);
+    click(tx, rowY(2));
+    click(tx, rowY(1)); // a click on another row is not a double click
+    assert(b.expanded == false && tree.items.selectedItem is b);
+    // children changed: no row gets input until the rows are rebuilt (they may show destroyed items)
+    TreeItem z = tree.items.newChild("z", "Z"d, null);
+    tree.items.removeChild("z");
+    tree.items.addChild(z, 0);
+    click(tx, rowY(2));
+    mouse(MouseAction.Move, MouseButton.None, tx, rowY(2));
+    assert(tree.items.selectedItem is b && tree.rows._hoverNode is null);
+    assert(tree.rowIds == ["z", "a", "b", "c", "c1"]);
+    tree.items.removeChild("z");
+    destroy(z);
+    assert(tree.rowIds == ["a", "b", "c", "c1"]);
+    // the expander: found by the adapter
+    short ex = -1;
+    foreach (x; rp.left .. rp.right)
+        if (adapter.expanderAt(c, 0, tree.rows.rowRect(2), x, rowY(2))) {
+            ex = cast(short)x;
+            break;
+        }
+    assert(ex >= 0);
+    click(ex, rowY(2));
+    assert(!c.expanded && tree.items.selectedItem is c);
+    click(ex, rowY(2)); // not a double click: the expander toggles once per click
+    assert(c.expanded);
+    // the right button: the popup menu of the item
+    TreeItem menuItem;
+    tree.popupMenu = delegate(TreeItems source, TreeItem item) { menuItem = item; return cast(MenuItem)null; };
+    mouse(MouseAction.ButtonDown, MouseButton.Right, tx, rowY(0));
+    assert(menuItem is a);
+    // the tooltip of the row under the mouse: its marks
+    c1.marks = 1;
+    mouse(MouseAction.Move, MouseButton.None, tx, rowY(3));
+    assert(tree.rows._hoverNode is cast(TreeNode)c1 && tree.rows.tooltipText == "modified"d);
+    c1.marks = 0; // the tooltip follows the marks of the hovered row
+    assert(tree.rows.tooltipText.length == 0);
+    c1.marks = 1;
+    assert(tree.rows.tooltipText == "modified"d);
+    mouse(MouseAction.Move, MouseButton.None, tx, rowY(2));
+    assert(tree.rows._hoverNode is cast(TreeNode)c && tree.rows.tooltipText.length == 0);
+    // the wheel goes to the scroll widget
+    assert(!tree.rows.onMouseEvent(new MouseEvent(MouseAction.Wheel, MouseButton.None, 0, tx, rowY(0), -1)));
+
+    // keys: Up, Down, and Space/Return toggle a folder or activate a leaf
+    tree.selectItem(a, false);
+    tree.rows.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.DOWN, 0));
+    assert(tree.items.selectedItem is b);
+    tree.rows.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.RETURN, 0));
+    assert(b.expanded);
+    tree.rows.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.DOWN, 0));
+    assert(tree.items.selectedItem is b1);
+    tree.rows.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.SPACE, 0));
+    assert(activations == 2 && activated is b1);
+    tree.rows.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.UP, 0));
+    assert(tree.items.selectedItem is b);
+
+    // scrolled to a selected item after the pending layout; focused at once
+    assert(tree.rowIds == ["a", "b", "b1", "c", "c1"]);
+    tree.layout(Rect(0, 0, 300, 2 * h));
+    assert(tree.scrollPos.y == 0);
+    tree.selectItem(c1);
+    assert(tree._itemToShow is c1); // the focus needs a window
+    tree.layout(Rect(0, 0, 300, 2 * h));
+    assert(tree._itemToShow is null && tree.scrollPos.y == 5 * h - tree.clientRect.height);
+    tree.makeItemVisible(a); // the scroll requested a layout: waits for it
+    assert(tree._itemToShow is a && tree.needLayout);
+    tree.layout(Rect(0, 0, 300, 2 * h));
+    assert(tree._itemToShow is null && tree.scrollPos.y == 0);
+    tree.layout(Rect(0, 0, 300, 2 * h)); // the one the scroll requested
+    assert(!tree.needLayout);
+    tree.makeItemVisible(c1); // laid out: at once
+    assert(tree._itemToShow is null && tree.scrollPos.y == 5 * h - tree.clientRect.height);
+    tree.layout(Rect(0, 0, 300, 2 * h));
+    tree.makeItemVisible(c); // on screen: no scroll
+    assert(!tree.needLayout && tree.scrollPos.y == 5 * h - tree.clientRect.height);
+
+    // back to a widget per item: the adapter is destroyed (a leak otherwise)
+    tree.adapter = null;
+    assert(tree.rowMap is null && cast(TreeRowsWidget)tree.contentWidget is null);
+    tree.layout(Rect(0, 0, 300, 4 * h));
+    assert(tree.findItemWidget(c1) !is null);
+    tree.adapter = new TreeItemsAdapter; // destroyed with the tree
+    assert(tree.rowIds == ["a", "b", "b1", "c", "c1"]);
 }
 
 /// expandAll()/collapseAll() change the whole subtree (also below expanded nodes) and notify the tree once: the
