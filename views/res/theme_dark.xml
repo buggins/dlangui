@@ -34,6 +34,7 @@
     <color id="grid_cell_border_color_header" value="#80000000"/>
     <color id="grid_cell_background_header" value="#C0808080"/>
     <color id="grid_cell_background_header_selected" value="#40B0B060"/>
+    <color id="grid_cell_text_color_changed" value="#FF8080"/>
     <color id="file_dialog_dir_name_color" value="#FFFF00"/>
 
     <style id="BUTTON"

@@ -1549,6 +1549,7 @@ Theme createDefaultTheme() {
             CustomColor("grid_cell_text_color_header", 0xFFFFFF),
             CustomColor("grid_cell_background_header", 0x808080),
             CustomColor("grid_cell_background_header_selected", 0x008000),
+            CustomColor("grid_cell_text_color_changed", 0xFF0000),
             CustomColor("file_dialog_dir_name_color", 0xFFFF00),
         ];
         static immutable CustomColor[] chartColors = [
@@ -1589,6 +1590,7 @@ Theme createDefaultTheme() {
             CustomColor("grid_cell_border_color_header", 0xC0202020),
             CustomColor("grid_cell_background_header", 0xC0909090),
             CustomColor("grid_cell_background_header_selected", 0x80FFC040),
+            CustomColor("grid_cell_text_color_changed", 0xC00000),
             CustomColor("file_dialog_dir_name_color", 0x000080),
         ];
         static immutable CustomColor[] chartColors = [
