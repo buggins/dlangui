@@ -223,9 +223,14 @@ There are no GUI or integration tests. Testing tips:
     buttons; in dmledit they did): press a dialog's default button with a posted Enter, move the focus with Tab; for
     message bar buttons add a temporary key hook to the editor in the Windows copy (e.g. F9/F11/F12 ->
     `onMessageAction(bar, externalChangeActions(_externalChangeShown)[i])`). Typing with .NET `SendKeys` (it
-    activates our window) can't send Ctrl+letter (Ctrl+S/F/H/R): use menus; `^{END}` works. Posted double clicks
-    are unreliable when a repaint happens between the two clicks (tree in widget mode, #1334, #1350): use a click
-    and a posted Enter, or the expander.
+    activates our window) can't send Ctrl+letter (Ctrl+S/F/H/R): use menus; `^{END}` works.
+    The real mouse cursor counts too: our Win32 backend calls `SetCapture`/`ReleaseCapture` on posted button
+    down/up, and each capture change makes Windows send a `WM_MOUSEMOVE` at the real cursor's position; with the
+    real cursor outside the window, `TrackMouseEvent` posts `WM_MOUSELEAVE` at once. Either can land between posted
+    messages: it clears a posted hover or breaks a posted double click (likely the #1334 misses too), so results
+    change from run to run (#1350). Never move the real cursor (it is the user's). A run counts only if a temporary
+    log of `WM_MOUSEMOVE`/`WM_MOUSELEAVE` in `onMouse` shows nothing between the posted messages; else use a click
+    and a posted Enter, or the expander, instead of a double click or a hover.
   - Window activation without touching other windows: post `WM_ACTIVATE` with wParam 0, then 1; it runs
     focus-triggered code such as the EditBox external change check.
   - A window screenshot (`PrintWindow`) paints the window: it can show a change that was never drawn on screen
