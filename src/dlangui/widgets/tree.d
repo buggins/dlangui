@@ -278,28 +278,46 @@ class TreeItem {
         }
     }
     /// the tree widget refreshes its rows (expanders, visibility of children) also when expand() or collapse() is
-    /// called directly (#1334); the expandedChange signal stays for toggles (toggleExpand)
+    /// called directly (#1334); the expandedChange signal is for toggles (toggleExpand) and expandAll()/collapseAll()
     protected void onExpandedStateChanged() {
         if (auto r = root)
             r.onStateChange();
     }
-    /// expand this node and all children
+    /// expand this node, all nodes below it (also below already expanded ones) and its parents; the tree is notified
+    /// once, the expandedChange signal gets each changed item (#1336: a layout per folder made this slow for large
+    /// trees). The states are set directly: overrides of expand() or toggleExpand() aren't called.
     void expandAll() {
-        foreach(c; _children) {
-            if (!c._expanded && c.canCollapse) //?
-                c.expandAll();
+        TreeItem[] changed;
+        collectSubtreeExpanded(true, changed, true);
+        for (TreeItem p = _parent; p !is null && !p.isRoot; p = p._parent) {
+            if (!p._expanded) {
+                p._expanded = true;
+                changed ~= p;
+            }
         }
-        if (!expanded)
-            toggleExpand(this);
+        notifyExpandedStates(changed);
     }
-    /// expand this node and all children
+    /// collapse this node and all nodes below it that can collapse; notified as expandAll() (#1336)
     void collapseAll() {
-        foreach(c; _children) {
-            if (c._expanded && c.canCollapse)
-                c.collapseAll();
+        TreeItem[] changed;
+        collectSubtreeExpanded(false, changed, true);
+        notifyExpandedStates(changed);
+    }
+    private void notifyExpandedStates(TreeItem[] changed) {
+        if (changed.length)
+            if (auto r = root)
+                r.onExpandedStatesChange(changed);
+    }
+    /// nodes with children; the node expandAll() is called on also without children
+    private void collectSubtreeExpanded(bool expand, ref TreeItem[] changed, bool top) {
+        if (!hasChildren && !(top && expand))
+            return;
+        if (expand ? !_expanded : (_expanded && canCollapse)) {
+            _expanded = expand;
+            changed ~= this;
         }
-        if (expanded)
-            toggleExpand(this);
+        foreach (c; _children)
+            c.collectSubtreeExpanded(expand, changed, false);
     }
 
     @property TreeItem selectedItem() {
@@ -517,6 +535,25 @@ class TreeItems : TreeItem {
     void onStateChange() {
         if (stateListener.assigned)
             stateListener(this);
+    }
+
+    protected bool _expandedStatesChanging;
+    /// true while onExpandedStatesChange() sends the expand listener the items of one change (expandAll(),
+    /// collapseAll()); the state listener is called after the last one (#1336)
+    @property bool expandedStatesChanging() const { return _expandedStatesChanging; }
+
+    /// called by items when expandAll()/collapseAll() changed the expanded state of several items: the expand
+    /// listener gets each item (apps save expanded states), then the state listener once (the tree lays out once)
+    void onExpandedStatesChange(TreeItem[] changed) {
+        {
+            bool outer = _expandedStatesChanging; // a listener may expand or collapse all, too
+            _expandedStatesChanging = true;
+            scope(exit) _expandedStatesChanging = outer;
+            if (expandListener.assigned)
+                foreach (item; changed)
+                    expandListener(this, item);
+        }
+        onStateChange();
     }
 
     /// called by items when text, icon or marks change
@@ -1218,7 +1255,16 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
         //updateScrollBars();
     }
 
+    protected bool _layoutAfterExpandedStates;
+
     override void onTreeStateChange(TreeItems source) {
+        if (_layoutAfterExpandedStates && !source.expandedStatesChanging) {
+            // the end of expandAll()/collapseAll(): rows and positions up to date when it returns, as after a toggle
+            _layoutAfterExpandedStates = false;
+            _needUpdateWidgetStates = true;
+            layout(pos);
+            return;
+        }
         _needUpdateWidgetStates = true;
         requestLayout();
         //updateScrollBars();
@@ -1243,7 +1289,10 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
     override void onTreeExpandedStateChange(TreeItems source, TreeItem item) {
         if (expandedChange.assigned)
             expandedChange(source, item);
-        layout(pos);
+        if (source.expandedStatesChanging)
+            _layoutAfterExpandedStates = true; // one of many items (expandAll/collapseAll): lay out once, after all (#1336)
+        else
+            layout(pos);
         //requestLayout();
         //updateScrollBars();
     }
@@ -1512,4 +1561,91 @@ unittest {
     a.removeChild("a2");
     w.updateWidget();
     assert(w._expander.drawableId == "arrow_right_hollow" && w._expander.visibility == Visibility.Invisible);
+}
+
+/// expandAll()/collapseAll() change the whole subtree (also below expanded nodes) and notify the tree once: the
+/// expandedChange signal gets each changed item, the tree lays out once after all of them, not per folder (#1336)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    auto _ = useTestTheme();
+    static class TestTree : TreeWidget {
+        int layouts;
+        this() { super("test_tree"); }
+        // TreeItemWidget needs fonts, which unittests don't have
+        override protected Widget createItemWidget(TreeItem item) { return new Widget(item.id); }
+        override void layout(Rect rc) { layouts++; } // count only
+        @property bool needsStateUpdate() { return _needUpdateWidgetStates; }
+        void clearStateUpdate() { _needUpdateWidgetStates = false; }
+    }
+    auto tree = new TestTree;
+    scope(exit) destroy(tree);
+    string[] changes;
+    TreeItem nested; // collapsed all by the handler when it gets the first item of a batch
+    tree.expandedChange = delegate(TreeItems source, TreeItem item) {
+        changes ~= item.id ~ (item.expanded ? "+" : "-");
+        if (nested) {
+            TreeItem n = nested;
+            nested = null;
+            n.collapseAll();
+        }
+    };
+    // a > a1 > a11 > a111, a > a2, b; items are expanded when created
+    TreeItem a = tree.items.newChild("a", "A"d);
+    TreeItem a1 = a.newChild("a1", "A1"d);
+    TreeItem a11 = a1.newChild("a11", "A11"d);
+    a11.newChild("a111", "A111"d);
+    a.newChild("a2", "A2"d);
+    tree.items.newChild("b", "B"d);
+    a11.collapse(); // collapsed below an expanded node
+    tree.clearStateUpdate();
+    a.expandAll();
+    assert(a11.expanded);
+    assert(changes == ["a11+"]); // the old code didn't look below expanded nodes
+    assert(tree.layouts == 1 && tree.needsStateUpdate); // laid out once, when it returns
+    changes = null;
+    tree.layouts = 0;
+    tree.clearStateUpdate();
+    a.collapseAll();
+    assert(!a.expanded && !a1.expanded && !a11.expanded);
+    assert(changes == ["a-", "a1-", "a11-"]); // leaves have no state to change
+    assert(tree.layouts == 1 && tree.needsStateUpdate);
+    // nothing to change: no notification
+    changes = null;
+    tree.layouts = 0;
+    tree.clearStateUpdate();
+    a.collapseAll();
+    assert(changes.length == 0 && !tree.needsStateUpdate && tree.layouts == 0);
+    // expandAll() of a node below collapsed ones also expands them, and reports them
+    a11.expandAll();
+    assert(a11.expanded && a1.expanded && a.expanded);
+    assert(changes == ["a11+", "a1+", "a+"]);
+    assert(!tree.items.expandedStatesChanging);
+    // a collapsed node without children is expanded too
+    TreeItem b = tree.items.child(1);
+    b.collapse();
+    changes = null;
+    b.expandAll();
+    assert(b.expanded && changes == ["b+"]);
+    // a handler that collapses all of another node while it gets the items of a batch: one layout for both
+    b.newChild("b1", "B1"d);
+    a.expandAll();
+    nested = b;
+    changes = null;
+    tree.layouts = 0;
+    a.collapseAll();
+    assert(changes == ["a-", "b-", "a1-", "a11-"]);
+    assert(!b.expanded && tree.layouts == 1 && !tree.items.expandedStatesChanging);
+    // a single toggle still lays out at once
+    tree.layouts = 0;
+    tree.items.toggleExpand(a); // collapsed by the case above
+    assert(a.expanded && tree.layouts == 1);
+    // collapseAll() keeps a node that can't collapse (the single top level node with noCollapseForSingleTopLevelItem)
+    auto items = new TreeItems;
+    scope(exit) destroy(items);
+    items.noCollapseForSingleTopLevelItem = true;
+    TreeItem t = items.newChild("t", "T"d);
+    TreeItem t1 = t.newChild("t1", "T1"d);
+    t1.newChild("t11", "T11"d);
+    t.collapseAll();
+    assert(t.expanded && !t1.expanded);
 }
