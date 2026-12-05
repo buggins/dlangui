@@ -1,0 +1,532 @@
+/**
+The visible rows of a tree, without widgets (#1345, phase 1 of #1332).
+
+`TreeRowMap` keeps the flattened list of the rows of a tree: the nodes whose ancestors are all expanded, in the
+order a tree widget shows them, with their depth and an optional width. It is updated in place when a node is
+expanded or collapsed or its children change. Tree views that draw only the visible rows use it to map between row
+indexes and nodes.
+
+Synopsis:
+
+----
+import dlangui.core.treerows;
+
+auto rows = new TreeRowMap(treeItems); // TreeItem implements TreeNode
+TreeNode first = rows.node(0);
+// after an item was expanded or collapsed, or children were added to it or removed from it
+rows.update(item);
+// after expandAll() or collapseAll(): the items it changed, at once
+rows.update(changedItems);
+----
+*/
+module dlangui.core.treerows;
+
+/// A node of a tree, as `TreeRowMap` sees it (#1345); `TreeItem` implements it
+interface TreeNode {
+    /// parent node, null for the root
+    @property TreeNode parentNode();
+    /// number of children
+    @property int childCount();
+    /// child by index, `0 .. childCount`
+    TreeNode childNode(int index);
+    /// true when the children are shown
+    @property bool expanded();
+}
+
+/**
+The visible rows of a tree (#1345).
+
+The root is not a row. A node is a row when all its ancestors are expanded, the root included. Row indexes count
+from 0; the depth of a top-level node is 0.
+
+The map doesn't watch the tree. After a change, call:
+- `update(node)` for each node that was expanded or collapsed or got or lost children, in any order (a node that
+  is not a row is skipped); `TreeItem.expand()` also expands the parents: each one it changed;
+- `update(nodes)` for many changed nodes at once (`expandAll()`, `collapseAll()`): only the outermost are updated;
+- `updateWidth(node)` after a change of a node's width (text, icon);
+- `rebuild()` when the changed nodes are not known.
+
+With `TreeItems`, `expandListener` gets the item of a toggle and each item `expandAll()`/`collapseAll()` changed, but
+`TreeItem.expand()`/`collapse()` and adding or removing children notify without the item. `expandListener` holds a
+single delegate, which a `TreeWidget` uses: don't assign it for a tree shown in one.
+*/
+class TreeRowMap {
+    private static struct Row {
+        TreeNode node;
+        int depth;
+        int width;
+    }
+
+    private TreeNode _root;
+    private Row[] _rows;
+    private Row[] _newRows; // reused buffer for the rows `update()` inserts; holds no nodes between calls
+    private ptrdiff_t[void*] _index; // node -> row; built on demand
+    private bool _indexValid;
+    private int delegate(TreeNode node, int depth) _rowWidth;
+    private size_t[int] _widthCounts; // number of rows per width
+    private int _maxRowWidth;
+
+    /// creates the rows of the tree below `root` (null: no rows)
+    this(TreeNode root, int delegate(TreeNode node, int depth) rowWidth = null) {
+        _root = root;
+        _rowWidth = rowWidth;
+        rebuild();
+    }
+
+    /// the root node; it is not a row
+    @property TreeNode root() { return _root; }
+    /// sets another root and creates its rows
+    @property TreeRowMap root(TreeNode root) {
+        _root = root;
+        rebuild();
+        return this;
+    }
+
+    /// the width of a row, at least 0: called for each row when it is inserted, null: all widths are 0
+    @property int delegate(TreeNode node, int depth) rowWidth() { return _rowWidth; }
+    /// sets the width function and measures all rows with it
+    @property TreeRowMap rowWidth(int delegate(TreeNode node, int depth) dg) {
+        _rowWidth = dg;
+        remeasure();
+        return this;
+    }
+
+    /// number of rows
+    @property size_t rowCount() const { return _rows.length; }
+    /// node of a row
+    TreeNode node(size_t row) { return _rows[row].node; }
+    /// depth of a row, 0 for a top-level node
+    int depth(size_t row) const { return _rows[row].depth; }
+    /// width of a row, as `rowWidth` returned it
+    int width(size_t row) const { return _rows[row].width; }
+    /// the widest row; 0 without rows
+    @property int maxRowWidth() const { return _maxRowWidth; }
+
+    /// row of a node, -1 when the node is not a row
+    ptrdiff_t rowOf(TreeNode node) {
+        if (node is null)
+            return -1;
+        if (!_indexValid) {
+            foreach (i, ref r; _rows)
+                _index[key(r.node)] = i;
+            _indexValid = true;
+        }
+        if (auto p = key(node) in _index)
+            return *p;
+        return -1;
+    }
+
+    /// creates all rows again
+    void rebuild() {
+        _rows = null;
+        _widthCounts.clear();
+        _maxRowWidth = 0;
+        invalidateIndex();
+        if (_root && _root.expanded)
+            appendChildRows(_root, 0, _rows);
+        foreach (ref r; _rows)
+            addWidth(r.width);
+    }
+
+    /**
+    Makes the rows below a node match its current state, after it was expanded or collapsed or its children
+    changed: removes the rows of its descendants and inserts its visible subtree again. Skipped for a node that is
+    not a row; the root rebuilds all rows. Calls for several changed nodes give the same rows in any order.
+    */
+    void update(TreeNode node) {
+        if (node is null)
+            return;
+        if (node is _root) {
+            rebuild();
+            return;
+        }
+        ptrdiff_t r = findRow(node);
+        if (r < 0)
+            return;
+        size_t start = r + 1;
+        int d = _rows[r].depth;
+        size_t end = start;
+        while (end < _rows.length && _rows[end].depth > d)
+            end++;
+        _newRows.length = 0;
+        _newRows.assumeSafeAppend(); // reuse the buffer: appending to a shortened array would allocate a new one
+        if (node.expanded)
+            appendChildRows(node, d + 1, _newRows);
+        foreach (ref row; _rows[start .. end])
+            removeWidth(row.width);
+        foreach (ref row; _newRows)
+            addWidth(row.width);
+        replaceRows(start, end, _newRows);
+        foreach (ref row; _newRows)
+            row.node = null; // the buffer doesn't keep nodes alive
+        invalidateIndex();
+    }
+
+    /**
+    Updates many changed nodes at once, e.g. the items `expandAll()` or `collapseAll()` changed: a node below another
+    node of the list is skipped, as the outer node's update creates its rows. Gives the same rows as `update()` for
+    each node.
+    */
+    void update(TreeNode[] nodes) {
+        bool[void*] listed;
+        foreach (n; nodes)
+            if (n)
+                listed[key(n)] = true;
+        foreach (n; nodes) {
+            if (n is null)
+                continue;
+            bool inner = false;
+            for (TreeNode p = n.parentNode; p && !inner; p = p.parentNode)
+                inner = (key(p) in listed) !is null;
+            if (!inner)
+                update(n);
+        }
+    }
+
+    /// measures a row again after its node's width changed (text, icon); skipped for a node that is not a row
+    void updateWidth(TreeNode node) {
+        ptrdiff_t r = findRow(node);
+        if (r < 0)
+            return;
+        removeWidth(_rows[r].width);
+        _rows[r].width = measure(node, _rows[r].depth);
+        addWidth(_rows[r].width);
+    }
+
+    /// measures all rows again (theme or DPI change)
+    void remeasure() {
+        _widthCounts.clear();
+        _maxRowWidth = 0;
+        foreach (ref r; _rows) {
+            r.width = measure(r.node, r.depth);
+            addWidth(r.width);
+        }
+    }
+
+    // drops the index: it would keep nodes that are no longer rows alive
+    private void invalidateIndex() {
+        _index = null;
+        _indexValid = false;
+    }
+
+    private static void* key(TreeNode node) {
+        return cast(void*)cast(Object)node; // by identity: a node class may define opEquals/toHash
+    }
+
+    // the index after a change would be rebuilt for every update() of a batch (expandAll): a scan is cheaper there
+    private ptrdiff_t findRow(TreeNode node) {
+        if (node is null)
+            return -1;
+        if (_indexValid)
+            return rowOf(node);
+        foreach (i, ref r; _rows)
+            if (r.node is node)
+                return i;
+        return -1;
+    }
+
+    private int measure(TreeNode node, int depth) {
+        if (!_rowWidth)
+            return 0;
+        int w = _rowWidth(node, depth);
+        assert(w >= 0, "a negative row width"); // maxRowWidth starts at 0
+        return w;
+    }
+
+    private void appendChildRows(TreeNode parent, int depth, ref Row[] rows) {
+        int count = parent.childCount;
+        foreach (i; 0 .. count) {
+            TreeNode child = parent.childNode(i);
+            if (child is null)
+                continue;
+            rows ~= Row(child, depth, measure(child, depth));
+            if (child.expanded)
+                appendChildRows(child, depth + 1, rows);
+        }
+    }
+
+    // replaces rows start .. end with newRows, in place
+    private void replaceRows(size_t start, size_t end, Row[] newRows) {
+        size_t oldCount = end - start; // end >= start
+        size_t tail = _rows.length - end;
+        if (newRows.length > oldCount) {
+            size_t grow = newRows.length - oldCount;
+            _rows.length += grow;
+            // move the tail back, from its end
+            foreach_reverse (i; 0 .. tail)
+                _rows[start + newRows.length + i] = _rows[end + i];
+        } else if (newRows.length < oldCount) {
+            foreach (i; 0 .. tail)
+                _rows[start + newRows.length + i] = _rows[end + i];
+            size_t shrink = oldCount - newRows.length;
+            foreach (ref r; _rows[$ - shrink .. $])
+                r.node = null;
+            _rows.length -= shrink;
+        }
+        _rows[start .. start + newRows.length] = newRows[];
+    }
+
+    private void addWidth(int w) {
+        if (auto p = w in _widthCounts)
+            (*p)++;
+        else
+            _widthCounts[w] = 1;
+        if (w > _maxRowWidth)
+            _maxRowWidth = w;
+    }
+
+    private void removeWidth(int w) {
+        auto p = w in _widthCounts;
+        assert(p, "a row width that was not counted");
+        if (--(*p) > 0)
+            return;
+        _widthCounts.remove(w);
+        if (w < _maxRowWidth)
+            return;
+        // the widest row was removed: the next widest of the remaining widths
+        _maxRowWidth = 0;
+        foreach (k; _widthCounts.byKey)
+            if (k > _maxRowWidth)
+                _maxRowWidth = k;
+    }
+}
+
+/// rows of a small tree: order, depths, rowOf, update after collapse and expand, widths
+unittest {
+    import dlangui.widgets.tree : TreeItem, TreeItems;
+    auto tree = new TreeItems();
+    scope(exit) destroy(tree);
+    TreeItem a = tree.newChild("a", "a"d);
+    TreeItem a1 = a.newChild("a1", "a1"d);
+    TreeItem a11 = a1.newChild("a11", "a11"d);
+    TreeItem a2 = a.newChild("a2", "a2"d);
+    TreeItem b = tree.newChild("b", "bbbbbb"d);
+    auto rows = new TreeRowMap(tree, (TreeNode n, int depth) => depth * 10 + cast(int)(cast(TreeItem)n).text.length);
+    string ids() {
+        string s;
+        foreach (i; 0 .. rows.rowCount)
+            s ~= (s.length ? " " : "") ~ (cast(TreeItem)rows.node(i)).id;
+        return s;
+    }
+    assert(ids() == "a a1 a11 a2 b");
+    assert(rows.depth(0) == 0 && rows.depth(1) == 1 && rows.depth(2) == 2 && rows.depth(4) == 0);
+    assert(rows.rowOf(a11) == 2 && rows.rowOf(b) == 4 && rows.rowOf(tree) == -1 && rows.rowOf(null) == -1);
+    assert(rows.width(2) == 23 && rows.maxRowWidth == 23);
+
+    a1.collapse();
+    rows.update(a1);
+    assert(ids() == "a a1 a2 b");
+    assert(rows.rowOf(a11) == -1 && rows.rowOf(a2) == 2);
+    assert(rows.maxRowWidth == 12); // a1, a2 (12), b (6)
+    a.collapse();
+    rows.update(a);
+    assert(ids() == "a b");
+    rows.update(a11); // not a row: skipped
+    assert(ids() == "a b");
+    // a11.expand() expands its parents too; their updates in any order
+    a11.expand();
+    rows.update(a11);
+    rows.update(a);
+    rows.update(a1);
+    assert(ids() == "a a1 a11 a2 b");
+    assert(rows.maxRowWidth == 23);
+
+    // widths: a text change, a row removed
+    b.text = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"d; // 30
+    rows.updateWidth(b);
+    assert(rows.maxRowWidth == 30);
+    tree.removeChild(b);
+    rows.update(tree);
+    assert(ids() == "a a1 a11 a2" && rows.maxRowWidth == 23);
+    destroy(b);
+    a1.removeChild(a11);
+    rows.update(a1);
+    assert(ids() == "a a1 a2" && rows.maxRowWidth == 12);
+    destroy(a11);
+    // another width function, then none
+    rows.rowWidth = (TreeNode n, int depth) => 5 - depth;
+    assert(rows.maxRowWidth == 5 && rows.width(1) == 4);
+    rows.rowWidth = null;
+    assert(rows.maxRowWidth == 0);
+    // a collapsed root has no rows; no root, no rows
+    tree.collapse();
+    rows.update(tree);
+    assert(rows.rowCount == 0 && rows.rowOf(a) == -1);
+    tree.expand();
+    rows.update(tree);
+    assert(ids() == "a a1 a2");
+    rows.root = null;
+    assert(rows.rowCount == 0 && rows.rowOf(a) == -1);
+}
+
+/// a batch updates only its outermost nodes: each new row is measured once
+unittest {
+    import dlangui.widgets.tree : TreeItem, TreeItems;
+    auto tree = new TreeItems();
+    scope(exit) destroy(tree);
+    TreeItem a = tree.newChild("a", "a"d);
+    TreeItem a1 = a.newChild("a1", "a1"d);
+    a1.newChild("a11", "a11"d);
+    TreeItem a2 = a.newChild("a2", "a2"d);
+    a2.newChild("a21", "a21"d);
+    tree.newChild("b", "b"d);
+    int measured;
+    auto rows = new TreeRowMap(tree, (TreeNode n, int depth) { measured++; return depth; });
+    assert(rows.rowCount == 6 && measured == 6);
+    TreeNode[] changed;
+    tree.expandListener = delegate(TreeItems source, TreeItem item) { changed ~= item; };
+    a.collapseAll();
+    assert(changed.length == 3); // a, a1, a2
+    rows.update(changed);
+    assert(rows.rowCount == 2);
+    changed = null;
+    measured = 0;
+    a.expandAll();
+    assert(changed.length == 3);
+    rows.update(changed);
+    assert(rows.rowCount == 6);
+    assert(measured == 4); // a1, a11, a2, a21; with a1 and a2 updated again: 6
+    // the root in a batch rebuilds once; nulls are skipped
+    measured = 0;
+    rows.update([a1, cast(TreeNode)tree, null, a]);
+    assert(rows.rowCount == 6 && measured == 6);
+    // the insert buffer is reused; the index is dropped after a change (it would keep removed nodes alive)
+    rows.update(a);
+    auto buffer = rows._newRows.ptr;
+    assert(rows.rowOf(a2) == 3 && rows._index.length == 6);
+    rows.update(a);
+    assert(rows._newRows.ptr is buffer && rows._index is null);
+}
+
+/// random trees and changes: the rows always match the visible items of the tree in order (`TreeItem.isVisible()`)
+unittest {
+    import std.random : Random, uniform;
+    import std.conv : to;
+    import dlangui.widgets.tree : TreeItem, TreeItems;
+    auto rnd = Random(1345);
+    auto tree = new TreeItems();
+    scope(exit) destroy(tree);
+    TreeItem[] all; // items in the tree
+    int nextId;
+    TreeItem addRandom() {
+        TreeItem parent = all.length && uniform(0, 8, rnd) ? all[uniform(0, all.length, rnd)] : tree;
+        int index = uniform(-1, parent.childCount + 1, rnd);
+        string id = to!string(nextId++);
+        auto item = new TreeItem(id, to!dstring(id ~ "xxxxxxxxxx"[0 .. uniform(0, 10, rnd)]));
+        parent.addChild(item, index >= parent.childCount ? -1 : index);
+        if (uniform(0, 3, rnd) == 0)
+            item.collapse();
+        all ~= item;
+        return item;
+    }
+    foreach (i; 0 .. 300)
+        addRandom();
+    int widthOf(TreeNode n, int depth) {
+        return depth * 7 + cast(int)(cast(TreeItem)n).text.length;
+    }
+    auto rows = new TreeRowMap(tree, &widthOf);
+    // the per-item notifications of toggles and expandAll()/collapseAll() update the map, one by one or in a batch
+    bool batchMode;
+    TreeNode[] pending;
+    tree.expandListener = delegate(TreeItems source, TreeItem item) {
+        if (batchMode && source.expandedStatesChanging)
+            pending ~= item;
+        else
+            rows.update(item);
+    };
+
+    void check(string step) {
+        TreeItem[] expected;
+        void collect(TreeItem item) {
+            foreach (c; item) {
+                if (c.isVisible)
+                    expected ~= c;
+                collect(c);
+            }
+        }
+        collect(tree);
+        assert(rows.rowCount == expected.length, step);
+        int maxWidth;
+        foreach (i, item; expected) {
+            assert(rows.node(i) is item, step);
+            assert(rows.depth(i) == item.level - 1, step);
+            assert(rows.width(i) == widthOf(item, item.level - 1), step);
+            if (rows.width(i) > maxWidth)
+                maxWidth = rows.width(i);
+        }
+        assert(rows.maxRowWidth == maxWidth, step);
+        foreach (k; 0 .. 5) {
+            TreeItem item = all[uniform(0, all.length, rnd)];
+            ptrdiff_t expectedRow = -1;
+            foreach (i, e; expected)
+                if (e is item)
+                    expectedRow = i;
+            assert(rows.rowOf(item) == expectedRow, step);
+        }
+    }
+    check("initial");
+    foreach (step; 0 .. 3000) {
+        int op = uniform(0, 8, rnd);
+        TreeItem item = all[uniform(0, all.length, rnd)];
+        string name = to!string(step) ~ ": " ~ to!string(op);
+        final switch (op) {
+            case 0: // collapse one item
+                item.collapse();
+                rows.update(item);
+                break;
+            case 1: { // expand an item and its parents; updates from the leaf up
+                TreeItem[] changed;
+                for (TreeItem p = item; p && !p.isRoot; p = p.parent)
+                    if (!p.expanded)
+                        changed ~= p;
+                item.expand();
+                foreach (p; changed)
+                    rows.update(p);
+                break;
+            }
+            case 2: // expandAll/collapseAll: the expandListener gets each changed item
+                batchMode = uniform(0, 2, rnd) == 1;
+                pending = null;
+                if (uniform(0, 2, rnd))
+                    item.expandAll();
+                else
+                    item.collapseAll();
+                if (batchMode)
+                    rows.update(pending);
+                batchMode = false;
+                break;
+            case 3: // add an item
+                rows.update(addRandom().parent);
+                break;
+            case 4: // remove an item (and its subtree)
+                if (all.length > 50) {
+                    TreeItem parent = item.parent;
+                    parent.removeChild(item);
+                    rows.update(parent);
+                    TreeItem[] left;
+                    foreach (x; all)
+                        if (x !is item && !item.isAncestorOf(x))
+                            left ~= x;
+                    all = left;
+                    destroy(item);
+                }
+                break;
+            case 5: // text change
+                item.text = to!dstring(item.id ~ "yyyyyyyyyyyyyyyy"[0 .. uniform(0, 16, rnd)]);
+                rows.updateWidth(item);
+                break;
+            case 6: // the same updates again change nothing
+                rows.update(item);
+                rows.update(item.parent);
+                break;
+            case 7: // the index is used for rowOf() between updates
+                break;
+        }
+        check(name);
+    }
+    // rebuild gives the same rows
+    size_t count = rows.rowCount;
+    rows.rebuild();
+    assert(rows.rowCount == count);
+    check("rebuild");
+}
