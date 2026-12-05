@@ -196,13 +196,26 @@ class TreeItem {
     }
 
     void clear() {
-        foreach(c; _children) {
+        TreeItems r = root; // null for an item removed from its tree (#1337)
+        // the selection is cleared when it is below this item; the content change first, so the tree shows the new
+        // selection in its recreated rows (#1337)
+        bool selectionRemoved = r && isAncestorOf(r.selectedItem);
+        foreach(c; _children)
             c.parent = null;
-            if(c is root.selectedItem)
-                root.selectItem(null);
-        }
         _children.clear();
-        root.onUpdate(this);
+        if (r) {
+            r.onUpdate(this);
+            if (selectionRemoved)
+                r.selectItem(null);
+        }
+    }
+
+    /// true if item is below this one (a child, a child of a child, ...)
+    bool isAncestorOf(TreeItem item) {
+        for (TreeItem p = item ? item._parent : null; p !is null; p = p._parent)
+            if (p is this)
+                return true;
+        return false;
     }
 
     @property TreeItem parent() { return _parent; }
@@ -321,11 +334,13 @@ class TreeItem {
     }
 
     @property TreeItem selectedItem() {
-        return root.selectedItem();
+        auto r = root; // null for an item removed from its tree (#1337)
+        return r ? r.selectedItem() : null;
     }
 
     @property TreeItem defaultItem() {
-        return root.defaultItem();
+        auto r = root;
+        return r ? r.defaultItem() : null;
     }
 
     @property bool isSelected() {
@@ -402,28 +417,34 @@ class TreeItem {
     /// adds child, returns added item
     TreeItem addChild(TreeItem item, int index = -1) {
         TreeItem res = _children.insert(item, index).parent(this).level(_level + 1);
-        root.onUpdate(res);
+        onUpdate(res); // no root for an item removed from its tree (#1337)
         return res;
     }
     /// removes child, returns removed item
     TreeItem removeChild(int index) {
         if (index < 0 || index >= _children.count)
             return null;
+        TreeItems r = root; // null for an item removed from its tree (#1337)
         TreeItem res = _children.remove(index);
+        if (res is null)
+            return null;
+        // the selection moves only when it is the removed item or below it (before, removing any item cleared it)
+        bool selectionRemoved = r && (r.selectedItem is res || res.isAncestorOf(r.selectedItem));
+        res.parent = null;
         TreeItem newSelection = null;
-        if (res !is null) {
-            res.parent = null;
-            if (root && root.selectedItem is res) {
-                if (index < _children.count)
-                    newSelection = _children[index];
-                else if (index > 0)
-                    newSelection = _children[index - 1];
-                else
-                    newSelection = this;
-            }
+        if (selectionRemoved) {
+            if (index < _children.count)
+                newSelection = _children[index];
+            else if (index > 0)
+                newSelection = _children[index - 1];
+            else
+                newSelection = this;
         }
-        root.selectItem(newSelection);
-        root.onUpdate(this);
+        if (r) {
+            r.onUpdate(this); // the content change first: the tree shows the new selection in its recreated rows
+            if (selectionRemoved)
+                r.selectItem(newSelection);
+        }
         return res;
     }
     /// removes child by reference, returns removed item
@@ -443,14 +464,18 @@ class TreeItem {
         if (root)
             root.onUpdate(item);
     }
+    // an item removed from its tree has no root; its row may still get input until the rows are recreated (#1337)
     protected void toggleExpand(TreeItem item) {
-        root.toggleExpand(item);
+        if (auto r = root)
+            r.toggleExpand(item);
     }
     protected void selectItem(TreeItem item) {
-        root.selectItem(item);
+        if (auto r = root)
+            r.selectItem(item);
     }
     protected void activateItem(TreeItem item) {
-        root.activateItem(item);
+        if (auto r = root)
+            r.activateItem(item);
     }
 
     protected TreeItem nextVisible(TreeItem item, ref bool found) {
@@ -889,7 +914,7 @@ class TreeItemWidget : HorizontalLayout {
     /// process mouse event; return true if event is processed by widget.
     override bool onMouseEvent(MouseEvent event) {
         if (event.action == MouseAction.ButtonDown && event.button == MouseButton.Right) {
-            if (popupMenuListener.assigned) {
+            if (popupMenuListener.assigned && _item.root) { // no menu for a row of a removed item (#1337)
                 MenuItem menu = popupMenuListener(_item.root, _item);
                 if (menu) {
                     PopupMenu popupMenu = new PopupMenu(menu);
@@ -924,7 +949,8 @@ class TreeItemWidget : HorizontalLayout {
     /// (CONSOLE_TREE_LEVEL_INDENT): 3/4 of a one-cell font is no indentation for the first level (#1335)
     protected int levelIndent() {
         int level = _item.level - 1;
-        if (!_item.root.canCollapseTopLevel())
+        auto r = _item.root; // null for an item removed from its tree (#1337)
+        if (r && !r.canCollapseTopLevel())
             level--;
         if (level < 0)
             level = 0;
@@ -1187,6 +1213,7 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
     }
 
     void clearAllItems() {
+        _itemToShow = null;
         items.clear();
         updateWidgets();
         requestLayout();
@@ -1211,6 +1238,12 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
         if (_needUpdateWidgetStates)
             updateWidgetStates();
         super.layout(rc);
+        if (_itemToShow && !_needUpdateWidgets) {
+            // selected or made visible while the rows waited to be recreated (#1337)
+            TreeItem item = _itemToShow;
+            _itemToShow = null;
+            showItem(item, false);
+        }
     }
 
     /// rows waiting to be recreated may show destroyed items (e.g. after items.clear() while the tree is hidden):
@@ -1297,7 +1330,13 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
         //updateScrollBars();
     }
 
+    /// the row of an item, with pending row states applied; null while the rows wait to be recreated after a content
+    /// change (they are recreated in the next layout, not here: this runs from input handlers of the rows, #1337)
     TreeItemWidget findItemWidget(TreeItem item) {
+        if (_needUpdateWidgets)
+            return null;
+        if (_needUpdateWidgetStates)
+            updateWidgetStates();
         for (int i = 0; i < _contentWidget.childCount; i++) {
             TreeItemWidget child = cast(TreeItemWidget) _contentWidget.child(i);
             if (child && child.item is item)
@@ -1307,18 +1346,34 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
     }
 
     override void onTreeItemSelected(TreeItems source, TreeItem selectedItem, bool activated) {
-        TreeItemWidget selected = findItemWidget(selectedItem);
-        if (selected && selected.visibility == Visibility.Visible) {
-            selected.setFocus();
-            makeWidgetVisible(selected, false, true);
-        }
+        showItem(selectedItem, true);
         if (selectionChange.assigned)
             selectionChange(source, selectedItem, activated);
     }
 
     void makeItemVisible(TreeItem item) {
+        showItem(item, false);
+    }
+
+    protected TreeItem _itemToShow;
+
+    /// scroll to the row of an item (and focus it); while the rows wait to be recreated, scroll to it after the next
+    /// layout, without focusing it: the focus may be elsewhere by then (#1337: e.g. the selection restored right after
+    /// a reload). A later request replaces a waiting one; no item (a cleared selection) drops it.
+    protected void showItem(TreeItem item, bool focus) {
+        if (!item || !_needUpdateWidgets)
+            _itemToShow = null;
+        if (!item)
+            return;
+        if (_needUpdateWidgets) {
+            _itemToShow = item;
+            requestLayout();
+            return;
+        }
         TreeItemWidget widget = findItemWidget(item);
         if (widget && widget.visibility == Visibility.Visible) {
+            if (focus)
+                widget.setFocus();
             makeWidgetVisible(widget, false, true);
         }
     }
@@ -1561,6 +1616,115 @@ unittest {
     a.removeChild("a2");
     w.updateWidget();
     assert(w._expander.drawableId == "arrow_right_hollow" && w._expander.visibility == Visibility.Invisible);
+
+    // rows waiting to be recreated after a content change (#1337)
+    static class RowsTree : TreeWidget {
+        this() { super("rows_tree"); }
+        void updateIfNeeded() {
+            if (_needUpdateWidgets)
+                updateWidgets();
+        }
+        TreeItemWidget row(int i) { return cast(TreeItemWidget)_contentWidget.child(i); }
+    }
+    auto tree = new RowsTree;
+    scope(exit) destroy(tree);
+    TreeItem x = tree.items.newChild("x", "X"d);
+    TreeItem y = tree.items.newChild("y", "Y"d);
+    y.newChild("y1", "Y1"d);
+    tree.updateIfNeeded();
+    TreeItemWidget yRow = tree.row(1);
+    assert(yRow.item is y && yRow._expander !is null);
+    int menuRequests;
+    yRow.popupMenuListener = delegate(TreeItems source, TreeItem item) { menuRequests++; return cast(MenuItem)null; };
+    // the row of a removed item (no root) may still get input before the rows are recreated: nothing happens
+    assert(tree.items.removeChild("y") is y && y.root is null);
+    yRow.click(yRow);
+    yRow.click(yRow); // a double click would toggle the item
+    yRow._expander.click(yRow._expander);
+    yRow.onMouseEvent(new MouseEvent(MouseAction.ButtonDown, MouseButton.Right, 0, 1, 1));
+    assert(menuRequests == 0 && tree.items.selectedItem is null && y.expanded);
+    int activations;
+    tree.items.selectionListener = delegate(TreeItems source, TreeItem item, bool activated) {
+        if (activated)
+            activations++;
+    };
+    TreeItemWidget xRow = tree.row(0);
+    assert(tree.items.removeChild("x") is x && x.root is null);
+    xRow.click(xRow);
+    xRow.click(xRow); // a double click would activate the leaf
+    assert(activations == 0);
+    tree.items.selectionListener = tree; // the tree's own listener again
+    // while the rows wait to be recreated there is no row: a click on an old row doesn't recreate the rows inside
+    // its own handler, and the selected item is shown (focused, scrolled to) after the next layout
+    TreeItem wi = tree.items.newChild("w", "W"d);
+    tree.updateIfNeeded();
+    TreeItemWidget wRow = tree.row(0);
+    assert(wRow.item is wi);
+    TreeItem z = tree.items.newChild("z", "Z"d); // rows wait to be recreated
+    assert(tree.findItemWidget(wi) is null && tree.findItemWidget(z) is null);
+    wRow.click(wRow);
+    assert(tree.items.selectedItem is wi && tree.row(0) is wRow);
+    assert(tree._itemToShow is wi);
+    tree.makeItemVisible(z); // a later request replaces it
+    assert(tree._itemToShow is z);
+    tree.clearSelection(); // no selection: nothing to show
+    assert(tree._itemToShow is null);
+    tree.selectItem(z);
+    assert(tree._itemToShow is z);
+    tree.layout(Rect(0, 0, 200, 200)); // recreates the rows, then shows the item
+    assert(tree._itemToShow is null);
+    tree.updateIfNeeded();
+    TreeItemWidget zRow = tree.findItemWidget(z);
+    assert(zRow !is null && zRow.item is z && zRow.visibility == Visibility.Visible);
+    // a request that waits is replaced by one made after the rows were recreated (e.g. by measure())
+    tree.items.newChild("v", "V"d);
+    tree.makeItemVisible(z);
+    assert(tree._itemToShow is z);
+    tree.updateIfNeeded();
+    tree.makeItemVisible(wi);
+    assert(tree._itemToShow is null);
+    // removing items: the selection moves only when it is removed (also below the removed item), after the content
+    // change, so it is shown in the recreated rows
+    TreeItem p = tree.items.newChild("p", "P"d);
+    TreeItem p1 = p.newChild("p1", "P1"d);
+    tree.items.newChild("q", "Q"d);
+    tree.updateIfNeeded();
+    tree.selectItem(p1);
+    tree.items.removeChild("q"); // not selected: the selection stays
+    assert(tree.items.selectedItem is p1);
+    tree.updateIfNeeded();
+    TreeItem before = tree.items.child(tree.items.childIndex(p) - 1);
+    tree.items.removeChild("p"); // the selection was below it: the item before it gets it
+    assert(tree.items.selectedItem is before && tree._itemToShow is before);
+    TreeItem c = tree.items.newChild("c", "C"d);
+    TreeItem c11 = c.newChild("c1", "C1"d).newChild("c11", "C11"d);
+    tree.updateIfNeeded();
+    tree.selectItem(c11);
+    c.clear(); // the selection was below it: cleared
+    assert(tree.items.selectedItem is null);
+    // findItemWidget() applies pending row states: a row hidden by a collapse is not visible
+    TreeItem f = tree.items.newChild("f", "F"d);
+    TreeItem f1 = f.newChild("f1", "F1"d);
+    tree.updateIfNeeded();
+    assert(tree.findItemWidget(f1).visibility == Visibility.Visible);
+    f.collapse();
+    assert(tree.findItemWidget(f1).visibility == Visibility.Gone);
+    // removeChild() and clear() of an item removed from its tree (no root)
+    assert(tree.items.removeChild("f") is f && f.root is null);
+    f.newChild("f2", "F2"d);
+    assert(f.removeChild("f2") !is null);
+    f.clear();
+    assert(f.childCount == 0);
+    assert(f.selectedItem is null && f.defaultItem is null && !f.isSelected);
+    auto fRow = new TreeItemWidget(f); // e.g. a custom row for an item about to be added
+    scope(exit) destroy(fRow);
+    assert(fRow._tabWidth == 0);
+    // clearAllItems() drops a request that waits
+    tree.items.newChild("u", "U"d);
+    tree.makeItemVisible(z);
+    assert(tree._itemToShow is z);
+    tree.clearAllItems();
+    assert(tree._itemToShow is null);
 }
 
 /// expandAll()/collapseAll() change the whole subtree (also below expanded nodes) and notify the tree once: the
