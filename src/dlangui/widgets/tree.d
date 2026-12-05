@@ -823,20 +823,8 @@ class TreeItemWidget : HorizontalLayout {
         //    tabText ~= singleTab;
         //_tab.text = cast(dstring)tabText;
         updateTab();
-        if (_item.canCollapse()) {
-            _expander = new ImageWidget("expander", _item.hasChildren && _item.expanded ? "arrow_right_down_black" : "arrow_right_hollow");
-            _expander.styleId = STYLE_TREE_ITEM_EXPAND_ICON;
-            _expander.clickable = true;
-            _expander.trackHover = true;
-            _expander.visibility = _item.hasChildren ? Visibility.Visible : Visibility.Invisible;
-            //_expander.setState(State.Parent);
-
-            _expander.click = delegate(Widget source) {
-                _item.selectItem(_item);
-                _item.toggleExpand(_item);
-                return true;
-            };
-        }
+        if (_item.canCollapse())
+            _expander = createExpander(); // its arrow and visibility: applyItemState() below
         click = delegate(Widget source) {
             long ts = currentTimeMillis();
             _item.selectItem(_item);
@@ -871,6 +859,47 @@ class TreeItemWidget : HorizontalLayout {
         // visibility (Gone under collapsed items), expander and selection from the item now, while the row has no
         // window: set later, each change invalidates and walks the window's widgets, for every row (#1334: about
         // 45 s for 13,000 rows on Windows)
+        applyItemState();
+    }
+
+    /// the expand/collapse arrow; not virtual: the constructor calls it
+    private ImageWidget createExpander() {
+        auto expander = new ImageWidget("expander");
+        expander.styleId = STYLE_TREE_ITEM_EXPAND_ICON;
+        expander.clickable = true;
+        expander.trackHover = true;
+        // the item when clicked: the row may have been bound to another one since (#1347)
+        expander.click = delegate(Widget source) {
+            _item.selectItem(_item);
+            _item.toggleExpand(_item);
+            return true;
+        };
+        return expander;
+    }
+
+    /**
+        Bind this row widget to another item (#1347), with the same result as constructing one for it: id,
+        indentation, expander, icon, label, marks, tooltip, and the state from the item (visibility, selected,
+        default). `TreeItemsAdapter` draws and measures all rows of a tree with one widget this way. Not from the
+        widget's own event handlers: bind() may destroy the expander.
+    */
+    void bind(TreeItem item) {
+        assert(item, "TreeItemWidget.bind: null item");
+        _item = item;
+        id = item.id;
+        lastClickTime = 0; // a double click is on one item
+        updateTab();
+        if (item.canCollapse()) {
+            if (!_expander) {
+                _expander = createExpander();
+                insertChild(_expander, 1); // after the indentation, as in the constructor
+            }
+        } else if (_expander) {
+            removeChild(_expander);
+            destroy(_expander);
+            _expander = null;
+        }
+        updateFromItem();
         applyItemState();
     }
 
@@ -975,6 +1004,8 @@ class TreeItemWidget : HorizontalLayout {
         _tabWidth = w;
         _tab.minWidth = w;
         _tab.maxWidth = w;
+        // measured again: TextWidget skips measuring while its font and text are the same (bind(), #1347)
+        _tab.requestLayout();
         return true;
     }
 
@@ -1100,7 +1131,99 @@ class TreeItemWidget : HorizontalLayout {
     }
 }
 
+/**
+    Draws and measures the rows of a tree with widgets it reuses, instead of a widget per item (#1347, phase 2 of
+    #1332). Rows are `TreeNode`s, e.g. the rows of a `TreeRowMap`; `TreeItemsAdapter` handles `TreeItem`s.
 
+    Changes of the tree don't go through the adapter: the tree widget gets them from its items.
+*/
+interface TreeAdapter {
+    /// the widget that draws the row of `node`, at `depth` (0 for a top-level row) with the row's `state` (flags
+    /// of `State`: selected, focused, hovered, pressed) as the tree keeps it; the caller measures it and
+    /// lays it out; it is reused for the next row, and the adapter owns it
+    Widget rowWidget(TreeNode node, int depth, uint state);
+    /// the measured size of the row of `node` (`WRAP_CONTENT`), without the states of `rowWidget()`; with
+    /// `uniformRowHeight` the height of every row is the first measured one
+    Point rowSize(TreeNode node, int depth);
+    /// true if all rows are as high as the first measured one
+    @property bool uniformRowHeight();
+    /// theme, language or DPI changed: the reused widgets are updated or created again, measured heights dropped
+    void onThemeChanged();
+}
+
+/**
+    `TreeAdapter` for `TreeItem`s (#1347): one `TreeItemWidget`, bound to each row in turn with
+    `TreeItemWidget.bind()`. The indentation and the default state come from the item. The widget only draws and
+    measures: input goes to the tree. It changes its state for each row (with focus notifications): don't connect
+    listeners to it.
+*/
+class TreeItemsAdapter : TreeAdapter {
+    protected TreeItemWidget _rowWidget;
+    protected bool _uniformRowHeight = true;
+    protected int _rowHeight = -1; // the uniform height; -1 while not measured
+
+    /// the state flags of a row that `rowWidget()` sets from its `state`; `rowSize()` measures without them,
+    /// except Selected from the item
+    enum uint ROW_STATES = State.Selected | State.Focused | State.Hovered | State.Pressed;
+
+    ~this() {
+        if (inGCFinalizer()) return; // finalized by the GC: a leak, touch nothing (#975)
+        if (_rowWidget)
+            destroy(_rowWidget);
+    }
+
+    /// create the reused row widget, for the first row's item
+    protected TreeItemWidget createRowWidget(TreeItem item) {
+        return new TreeItemWidget(item);
+    }
+
+    /// the reused row widget bound to the item of `node`
+    protected TreeItemWidget bound(TreeNode node) {
+        TreeItem item = cast(TreeItem)node;
+        assert(item, "TreeItemsAdapter: the node is not a TreeItem");
+        if (!_rowWidget)
+            _rowWidget = createRowWidget(item);
+        else
+            _rowWidget.bind(item);
+        _rowWidget.visibility = Visibility.Visible; // a row is drawn: not measured as Gone (0 high) when the item is
+                                                     // not visible (yet) for TreeItem.isVisible()
+        return _rowWidget;
+    }
+
+    override Widget rowWidget(TreeNode node, int depth, uint state) {
+        TreeItemWidget w = bound(node);
+        w.state = (w.state & ~ROW_STATES) | (state & ROW_STATES);
+        return w;
+    }
+
+    override Point rowSize(TreeNode node, int depth) {
+        TreeItemWidget w = bound(node);
+        w.resetState(ROW_STATES & ~State.Selected); // not the state of the row rowWidget() was called for last
+        w.measure(SIZE_UNSPECIFIED, SIZE_UNSPECIFIED);
+        if (!_uniformRowHeight)
+            return Point(w.measuredWidth, w.measuredHeight);
+        if (_rowHeight < 0)
+            _rowHeight = w.measuredHeight;
+        return Point(w.measuredWidth, _rowHeight);
+    }
+
+    override @property bool uniformRowHeight() { return _uniformRowHeight; }
+    /// all rows as high as the first measured one (default), or each row measured
+    @property TreeItemsAdapter uniformRowHeight(bool uniform) {
+        _uniformRowHeight = uniform;
+        _rowHeight = -1;
+        return this;
+    }
+
+    override void onThemeChanged() {
+        // created again for the next row: it may be bound to an item destroyed since (TreeItem.clear())
+        if (_rowWidget) {
+            destroy(_rowWidget);
+            _rowWidget = null;
+        }
+        _rowHeight = -1;
+    }
+}
 
 /// Abstract tree widget
 class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateChangeListener, OnTreeSelectionChangeListener, OnTreeExpandedStateListener, OnTreeItemChangeListener, OnKeyHandler {
@@ -1731,6 +1854,146 @@ unittest {
     assert(tree._itemToShow is z);
     tree.clearAllItems();
     assert(tree._itemToShow is null);
+
+    // TreeItemWidget.bind(): a row widget bound to items in turn is the same as one constructed for each (#1347)
+    auto bt = new TreeItems;
+    scope(exit) destroy(bt);
+    bt.noCollapseForSingleTopLevelItem = true;
+    bt.markDefs = [TreeItemMark(1, "emblem-modified", OverlayCorner.BottomRight, 0, "modified"d, '*')];
+    TreeItem s = bt.newChild("s", "S"d); // the single top-level item: no expander
+    TreeItem s1 = s.newChild("s1", "S1"d);
+    TreeItem s11 = s1.newChild("s11", "S11"d);
+    TreeItem s2 = s.newChild("s2", "S2, marked"d);
+    s2.marks = 1;
+    TreeItem s3 = s.newChild("s3", "S3"d);
+    s3.iconRes = "folder";
+    // measure: false for rows with an icon (measuring loads its drawable, and unittests have no drawable cache)
+    void checkBound(TreeItemWidget bound, TreeItem item, bool measure = true) {
+        auto fresh = new TreeItemWidget(item);
+        scope(exit) destroy(fresh);
+        assert(bound.item is item && bound.id == fresh.id);
+        assert(bound.childCount == fresh.childCount);
+        foreach (i; 0 .. bound.childCount)
+            assert(bound.child(i).id == fresh.child(i).id);
+        assert(bound._body.childCount == fresh._body.childCount);
+        foreach (i; 0 .. bound._body.childCount)
+            assert(bound._body.child(i).id == fresh._body.child(i).id);
+        assert(bound._tabWidth == fresh._tabWidth && bound._tab.minWidth == fresh._tab.minWidth);
+        assert((bound._expander is null) == (fresh._expander is null));
+        if (bound._expander)
+            assert(bound._expander.drawableId == fresh._expander.drawableId
+                && bound._expander.visibility == fresh._expander.visibility);
+        assert((bound._icon is null) == (fresh._icon is null));
+        if (bound._icon)
+            assert(bound._icon.drawableId == fresh._icon.drawableId);
+        assert(bound._label.text == fresh._label.text);
+        assert(bound.tooltipText == fresh.tooltipText && bound._label.tooltipText == fresh._label.tooltipText);
+        assert(bound.visibility == fresh.visibility);
+        assert((bound.state & (State.Selected | State.Default)) == (fresh.state & (State.Selected | State.Default)));
+        if (measure) {
+            bound.measure(SIZE_UNSPECIFIED, SIZE_UNSPECIFIED);
+            fresh.measure(SIZE_UNSPECIFIED, SIZE_UNSPECIFIED);
+            assert(bound.measuredWidth == fresh.measuredWidth && bound.measuredHeight == fresh.measuredHeight);
+        }
+    }
+    auto bw = new TreeItemWidget(s);
+    scope(exit) destroy(bw);
+    assert(bw._expander is null);
+    bt.selectItem(s1);
+    foreach (item; [s1, s11, s2, s]) { // expander added, leaf (hidden arrow), marks, expander removed
+        bw.bind(item);
+        checkBound(bw, item);
+    }
+    assert(bw._expander is null && bw._label.tooltipText is null);
+    bw.bind(s2);
+    assert(bw._expander !is null && bw._label.tooltipText == "modified"d);
+    s1.collapse(); // hollow arrow; s11 hidden
+    bt.setDefaultItem(s11);
+    foreach (item; [s1, s11, s3, s2]) { // an icon added and removed again
+        bw.bind(item);
+        checkBound(bw, item, item !is s3);
+    }
+    assert(bw.visibility == Visibility.Visible && bw._icon is null);
+    bw.bind(s11);
+    assert(bw.visibility == Visibility.Gone && (bw.state & State.Default));
+    s1.expand();
+    // a click on another item is not the second click of a double click
+    bw.bind(s2);
+    bw.click(bw);
+    bw.bind(s1);
+    bw.click(bw); // a double click would collapse it
+    assert(s1.expanded && bt.selectedItem is s1);
+
+    // TreeItemsAdapter: one widget for all rows, with the state from the tree
+    static class TestAdapter : TreeItemsAdapter {
+        int created;
+        int topPadding; // of the row widgets it creates
+        override protected TreeItemWidget createRowWidget(TreeItem item) {
+            created++;
+            auto w = new TreeItemWidget(item);
+            if (topPadding)
+                w.padding(Rect(0, topPadding, 0, 0));
+            return w;
+        }
+    }
+    auto adapter = new TestAdapter;
+    scope(exit) destroy(adapter);
+    assert(adapter.uniformRowHeight);
+    Widget rw = adapter.rowWidget(s2, 1, State.Selected | State.Hovered | State.Checked);
+    assert(adapter.created == 1 && rw.id == "s2" && (cast(TreeItemWidget)rw).item is s2);
+    assert((rw.state & TreeItemsAdapter.ROW_STATES) == (State.Selected | State.Hovered));
+    assert(!(rw.state & State.Checked)); // not a row state
+    assert(rw.enabled); // other flags stay
+    assert(adapter.rowWidget(s1, 1, State.Focused) is rw && adapter.created == 1);
+    assert((rw.state & TreeItemsAdapter.ROW_STATES) == State.Focused && rw.id == "s1"); // not the item's selection
+    // the default state comes from the item
+    assert(adapter.rowWidget(s11, 2, State.Hovered) is rw && (rw.state & State.Default));
+    assert(!(adapter.rowWidget(s2, 1, State.Hovered).state & State.Default));
+    // a row is measured as shown, also for an item that TreeItem.isVisible() doesn't count as visible (yet)
+    s1.collapse();
+    Point gs = adapter.rowSize(s11, 2);
+    assert(gs.x > 0 && gs.y > 0 && rw.visibility == Visibility.Visible);
+    s1.expand();
+    // measured without the states of the row drawn last; selected from the item
+    adapter.rowWidget(s2, 1, State.Selected | State.Focused | State.Hovered | State.Pressed);
+    adapter.rowSize(s2, 1);
+    assert(!(rw.state & TreeItemsAdapter.ROW_STATES));
+    adapter.rowWidget(s2, 1, State.Focused);
+    adapter.rowSize(s1, 1);
+    assert((rw.state & TreeItemsAdapter.ROW_STATES) == State.Selected);
+    foreach (item; [s, s1, s11, s2]) {
+        auto fresh = new TreeItemWidget(item);
+        scope(exit) destroy(fresh);
+        fresh.measure(SIZE_UNSPECIFIED, SIZE_UNSPECIFIED);
+        assert(adapter.rowSize(item, item.level - 1) == Point(fresh.measuredWidth, fresh.measuredHeight));
+    }
+    // the uniform height is the first measured one, measured again after a theme change
+    int h = adapter.rowSize(s1, 1).y;
+    rw.padding(Rect(0, 10, 0, 0));
+    assert(adapter.rowSize(s2, 1).y == h);
+    assert(rw.measuredHeight == h + 10); // measured: the width is needed
+    adapter.topPadding = 10;
+    adapter.onThemeChanged(); // the row widget is created again
+    rw = adapter.rowWidget(s2, 1, 0);
+    assert(adapter.created == 2);
+    assert(adapter.rowSize(s2, 1).y == h + 10);
+    rw.padding(Rect(0, 20, 0, 0));
+    assert(adapter.rowSize(s2, 1).y == h + 10);
+    adapter.uniformRowHeight = false; // each row measured
+    assert(!adapter.uniformRowHeight && adapter.rowSize(s2, 1).y == h + 20);
+    rw.padding(Rect(0, 30, 0, 0));
+    assert(adapter.rowSize(s2, 1).y == h + 30);
+    adapter.uniformRowHeight = true; // the height measured again
+    assert(adapter.rowSize(s2, 1).y == h + 30);
+    rw.padding(Rect(0, 20, 0, 0));
+    assert(adapter.rowSize(s2, 1).y == h + 30);
+    // the item drawn last was destroyed (TreeItem.clear()): a theme change doesn't touch it
+    auto other = new TreeItems;
+    scope(exit) destroy(other);
+    adapter.rowWidget(other.newChild("g", "G"d), 0, 0);
+    other.clear();
+    adapter.onThemeChanged();
+    assert(adapter.rowWidget(s2, 1, 0).id == "s2" && adapter.created == 3);
 }
 
 /// expandAll()/collapseAll() change the whole subtree (also below expanded nodes) and notify the tree once: the
