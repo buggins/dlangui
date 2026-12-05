@@ -69,6 +69,7 @@ Authors:   Vadim Lopatin, coolreader.org@gmail.com
 */
 module dlangui.widgets.tree;
 
+import dlangui.core.treerows : TreeNode;
 import dlangui.widgets.widget;
 import dlangui.widgets.controls;
 import dlangui.widgets.scroll;
@@ -135,7 +136,8 @@ unittest {
     assert(v.length == 2 && v[0].flag == Warning && v[1].flag == GitModified);
 }
 
-class TreeItem {
+/// an item of a tree; the root is `TreeItems`
+class TreeItem : TreeNode {
     protected TreeItem _parent;
     protected string _id;
     protected string _iconRes;
@@ -414,6 +416,10 @@ class TreeItem {
     @property int childCount() { return _children.count; }
     /// returns child by index
     TreeItem child(int index) { return _children.tryGet(index); }
+    /// TreeNode (#1345): the parent, null for the root
+    @property TreeNode parentNode() { return _parent; }
+    /// TreeNode (#1345): child by index
+    TreeNode childNode(int index) { return child(index); }
     /// adds child, returns added item
     TreeItem addChild(TreeItem item, int index = -1) {
         TreeItem res = _children.insert(item, index).parent(this).level(_level + 1);

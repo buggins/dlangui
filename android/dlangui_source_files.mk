@@ -28,6 +28,7 @@ $DLANGUI_DIR/src/dlangui/core/parseutils.d \
 $DLANGUI_DIR/src/dlangui/core/i18n.d \
 $DLANGUI_DIR/src/dlangui/core/dom.d \
 $DLANGUI_DIR/src/dlangui/core/editable.d \
+$DLANGUI_DIR/src/dlangui/core/treerows.d \
 $DLANGUI_DIR/src/dlangui/core/math3d.d \
 $DLANGUI_DIR/src/dlangui/core/logger.d \
 $DLANGUI_DIR/src/dlangui/core/settings.d \
