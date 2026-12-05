@@ -558,6 +558,7 @@ class EditableContent {
         _multiline = multiline;
         _lines.length = 1; // initial state: single empty line
         _editMarks.length = 1;
+        _tokenProps.length = 1; // as the lines: the syntaxSupport setter updates the token props of all lines (#1333)
         _undoBuffer = new UndoBuffer();
         newRevision();
     }
@@ -576,10 +577,9 @@ class EditableContent {
 
     @property EditableContent syntaxSupport(SyntaxSupport syntaxSupport) {
         _syntaxSupport = syntaxSupport;
-        if (_syntaxSupport) {
+        if (_syntaxSupport)
             _syntaxSupport.content = this;
-            updateTokenProps(0, cast(int)_lines.length);
-        }
+        updateTokenProps(0, cast(int)_lines.length); // without a syntax support: drops the old token props
         return this;
     }
 
@@ -819,8 +819,9 @@ class EditableContent {
     void clear() {
         newRevision();
         clearUndo();
-        clearEditMarks();
         _lines.length = 0;
+        _tokenProps.length = 0; // per-line arrays follow the lines
+        clearEditMarks();
         _invalidCharCount = 0;
         _invalidCharPositions = null;
     }
@@ -872,8 +873,10 @@ class EditableContent {
         return p.line >= 0 && p.line < _tokenProps.length && p.pos >= 0 && p.pos < _tokenProps[p.line].length  ? _tokenProps[p.line][p.pos] : 0;
     }
 
-    /// returns position for end of last line
+    /// returns position for end of last line; (0, 0) for a content without lines (after `clear()`)
     @property TextPosition endOfFile() {
+        if (!_lines.length)
+            return TextPosition(0, 0);
         return TextPosition(cast(int)_lines.length - 1, cast(int)_lines[$-1].length);
     }
 
@@ -3256,4 +3259,31 @@ unittest {
         assert(m.len == 0 && m.firstNonSpace == -1 && m.lastNonSpace == -1);
         assert(m.firstNonSpaceX == -1 && m.lastNonSpaceX == -1);
     }
+}
+
+/// syntaxSupport can be set on a new content, before any text (#1333: ArrayIndexError in clearTokenProps())
+unittest {
+    import dlangui.dml.dmlhighlight : DMLSyntaxSupport;
+    auto content = new EditableContent(true);
+    content.syntaxSupport = new DMLSyntaxSupport("");
+    assert(content.length == 1 && content.line(0) == ""d);
+    assert(content.lineTokenProps(0).length == 0);
+    content.text = "Foo { }"d;
+    assert(content.lineTokenProps(0).length == 7);
+    // a single line content too
+    auto single = new EditableContent(false);
+    single.syntaxSupport = new DMLSyntaxSupport("");
+    single.text = "x"d;
+    assert(single.lineTokenProps(0).length == 1);
+    // removing the syntax support drops the token props
+    content.syntaxSupport = null;
+    assert(content.lineTokenProps(0) is null);
+    // clear() leaves no per-line data behind
+    content.syntaxSupport = new DMLSyntaxSupport("");
+    content.text = "a\nb\nc"d;
+    content.clear();
+    assert(content.length == 0 && content.editMarks.length == 0 && content.lineTokenProps(0) is null);
+    content.syntaxSupport = new DMLSyntaxSupport("");
+    content.text = "d"d;
+    assert(content.lineTokenProps(0).length == 1 && content.editMarks.length == 1);
 }
