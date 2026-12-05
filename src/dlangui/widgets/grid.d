@@ -1736,8 +1736,12 @@ class GridWidgetBase : ScrollWidgetBase, GridModelAdapter, MenuItemActionHandler
         Point nspixels = nonScrollAreaPixels;
         int maxVisibleCol = colByAbsoluteX(_clientRect.width + _scrollX);
         int maxVisibleRow = rowByAbsoluteY(_clientRect.height + _scrollY);
+        // the non-scrollable rows, then the scrollable ones from the first one not scrolled out above (#1362: large
+        // trees in a grid; rowVisible() for every row above it was linear in the scroll position)
+        int firstScrollRow = max(nsrows, rowByAbsoluteY(nspixels.y + _scrollY));
+        int nextRow(int y) { return y + 1 < nsrows ? y + 1 : max(y + 1, firstScrollRow); }
         for (int phase = 0; phase < 2; phase++) { // phase0 == background, phase1 == foreground
-            for (int y = 0; y <= maxVisibleRow; y++) {
+            for (int y = 0; y <= maxVisibleRow; y = nextRow(y)) {
                 if (!rowVisible(y))
                     continue;
                 for (int x = 0; x <= maxVisibleCol; x++) {
@@ -2462,4 +2466,53 @@ unittest {
     assert(grid.sortIndicatorDrawable(0).isNull && grid.sortIndicatorDrawable(-1).isNull && grid.sortIndicatorDrawable(10).isNull);
     grid.setColSortIndicator(1, SortIndicator.None);
     assert(grid.sortIndicatorDrawable(1).isNull);
+}
+
+// drawing starts at the first scrollable row not scrolled out: the same cells as checking every row, with
+// rowVisible() called only near the visible rows (#1362)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    import dlangui.graphics.drawbuf : ColorDrawBuf;
+    import std.algorithm : sort;
+    auto _ = useTestTheme();
+
+    static class TestGrid : GridWidgetBase {
+        int rowVisibleCalls;
+        bool[int] drawnRows; // grid rows, header rows included
+        this() { super("grid"); }
+        override bool rowVisible(int y) {
+            rowVisibleCalls++;
+            return super.rowVisible(y);
+        }
+        override protected void drawCell(DrawBuf buf, Rect rc, int col, int row) { drawnRows[row + _headerRows] = true; }
+        override protected void drawHeaderCell(DrawBuf buf, Rect rc, int col, int row) { drawnRows[row + _headerRows] = true; }
+    }
+    auto grid = new TestGrid;
+    scope(exit) destroy(grid);
+    auto buf = new ColorDrawBuf(400, 400);
+    scope(exit) destroy(buf);
+    foreach (headerAndFixed; [true, false]) {
+        grid.headerRows = headerAndFixed ? 1 : 0;
+        grid.fixedRows = headerAndFixed ? 2 : 0;
+        grid.resize(3, 1000);
+        // no measure(): scrollbars load their images there, and unittests have no image cache
+        grid.layout(Rect(0, 0, 300, 10 * grid.defRowHeight));
+        foreach (scrollRows; [0, 1, 497, 990]) {
+            grid.scrollTo(0, 0);
+            grid.scrollBy(0, scrollRows);
+            grid._scrollY += grid.defRowHeight / 2; // a partly visible first row
+            // as checking every row: the rows rowVisible() accepts (row 0 always, also scrolled out) and that are not
+            // clipped out above the scrollable area
+            bool[int] expected;
+            foreach (y; 0 .. grid._rows)
+                if (grid.rowVisible(y) && (y < grid.nonScrollRows
+                        || grid.cellRectScroll(0, y).bottom > grid.nonScrollAreaPixels.y))
+                    expected[y] = true;
+            grid.rowVisibleCalls = 0;
+            grid.drawnRows = null;
+            grid.drawClient(buf);
+            assert(grid.drawnRows.keys.sort.equal(expected.keys.sort));
+            assert(grid.rowVisibleCalls <= 2 * (expected.length + 2)); // both phases
+        }
+    }
 }

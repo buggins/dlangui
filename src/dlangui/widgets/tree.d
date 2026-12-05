@@ -1318,6 +1318,147 @@ class TreeItemsAdapter : TreeAdapter {
 }
 
 /**
+    The rows of a `TreeItems` tree drawn by a `TreeAdapter` (#1350, #1362): a `TreeRowMap` kept up to date from the
+    tree's notifications, for widgets that draw tree rows (`TreeWidgetBase` in adapter mode, the tree grid #307).
+
+    The host forwards the notifications of its tree (`onContentChange`, `onRowsChange`, `onItemChange`,
+    `onThemeChanged`) and calls `updateRows()` before it uses the rows: the changes are applied then. The tree is read
+    through a delegate, as the host may replace it (`TreeWidgetBase.items` is a `ref` property). `layoutNeeded` is
+    called when a row measured again in `updateRows()` changed the content size: this may run from drawing or
+    scrolling, without a pending layout. The host owns the adapter.
+*/
+final class TreeRowsController {
+    /// more pending updates than this: the rows are rebuilt instead
+    enum MAX_PENDING_ROW_UPDATES = 1024;
+
+    private TreeItems delegate() _items;
+    private TreeAdapter _adapter;
+    private void delegate() _layoutNeeded;
+    private TreeRowMap _rowMap;
+    private TreeNode[] _pendingRowUpdates; // expanded or collapsed since the last update of the rows
+    private bool _rowsNeedRebuild; // children changed (or many pending updates): rebuilt, keeping the sizes of the rows that stay
+    private bool _rowsNeedMeasure; // all rows measured again (theme)
+    private bool _measuredCanCollapseTopLevel; // as when the rows were measured: indentation and expanders
+    private bool _measuredUniformRowHeight; // ditto: the adapter's heights
+    private TreeItemMark[] _measuredMarkDefs; // ditto, a copy: console labels show the marks
+    // the items whose rows were measured as selected and as default (their style may change the size); addresses
+    // only, never dereferenced: compared with TreeRowMap keys
+    private void* _measuredSelected;
+    private void* _measuredDefault;
+
+    /**
+        `items` returns the host's current tree, `measureRow` the size of a row (usually `adapter.rowSize`);
+        `layoutNeeded` requests a layout of the host.
+    */
+    this(TreeItems delegate() items, TreeAdapter adapter, Point delegate(TreeNode node, int depth) measureRow,
+            void delegate() layoutNeeded) {
+        _items = items;
+        _adapter = adapter;
+        _layoutNeeded = layoutNeeded;
+        _rowMap = new TreeRowMap(null, measureRow);
+    }
+
+    /// the rows; call `updateRows()` before using them
+    @property TreeRowMap rowMap() { return _rowMap; }
+    /// the adapter the rows are measured with
+    @property TreeAdapter adapter() { return _adapter; }
+    /// true after a change of children until `updateRows()`: the rows may show destroyed items, so no row gets input
+    @property bool rowsNeedRebuild() { return _rowsNeedRebuild; }
+
+    /// apply the changes since the last call to the rows
+    void updateRows() {
+        TreeItems tree = _items();
+        // by value: the definitions may be changed in place and set again
+        if (tree.canCollapseTopLevel() != _measuredCanCollapseTopLevel || tree.markDefs != _measuredMarkDefs
+                || _adapter.uniformRowHeight != _measuredUniformRowHeight) {
+            _measuredCanCollapseTopLevel = tree.canCollapseTopLevel();
+            _measuredMarkDefs = tree.markDefs.dup;
+            _measuredUniformRowHeight = _adapter.uniformRowHeight;
+            _adapter.onThemeChanged(); // drops the measured (uniform) height: the rows may be measured another way
+            _rowsNeedMeasure = true;
+        }
+        bool measuredAll = _rowMap.root !is tree || _rowsNeedMeasure;
+        if (measuredAll) {
+            if (_rowMap.root !is tree)
+                _rowMap.root = tree; // builds and measures all rows
+            else
+                _rowMap.rebuild();
+        } else if (_rowsNeedRebuild) {
+            _rowMap.rebuild(true);
+        } else if (_pendingRowUpdates.length) {
+            _rowMap.update(_pendingRowUpdates);
+        }
+        _rowsNeedMeasure = false;
+        _rowsNeedRebuild = false;
+        _pendingRowUpdates = null;
+        // rows are measured with the selected and default styles of their items: measure the rows that got or lost one
+        void* selected = cast(void*)tree.selectedItem; // may be destroyed (TreeItems.setDefaultItem() is kept): no dereference
+        void* def = cast(void*)tree.defaultItem;
+        if (!measuredAll) {
+            if (selected !is _measuredSelected) {
+                measureRowAgain(_measuredSelected);
+                measureRowAgain(selected);
+            }
+            if (def !is _measuredDefault) {
+                measureRowAgain(_measuredDefault);
+                measureRowAgain(def);
+            }
+        }
+        _measuredSelected = selected;
+        _measuredDefault = def;
+    }
+
+    /// children changed: the rows are rebuilt (the removed items may be destroyed: no pending update may refer to them)
+    void onContentChange() {
+        _rowsNeedRebuild = true;
+        _pendingRowUpdates = null;
+    }
+
+    /// an item was expanded or collapsed: the rows below it are updated before they are used next
+    void onRowsChange(TreeItem item) {
+        if (_rowsNeedRebuild)
+            return;
+        if (_pendingRowUpdates.length < MAX_PENDING_ROW_UPDATES) {
+            _pendingRowUpdates ~= item;
+        } else {
+            // e.g. many changes while the tree is not laid out (hidden): one rebuild, not a growing list
+            _rowsNeedRebuild = true;
+            _pendingRowUpdates = null;
+        }
+    }
+
+    /// an item's text, icon or marks changed: its row is measured again (also without a size change: console labels
+    /// show the marks); true if the content size changed (lay out), false if the row only needs drawing
+    bool onItemChange(TreeItem item) {
+        ptrdiff_t r = _rowMap.root is _items() ? _rowMap.rowOf(item) : -1;
+        return r >= 0 && measureRowAgainAt(r);
+    }
+
+    /// the theme changed: all rows are measured again
+    void onThemeChanged() {
+        _adapter.onThemeChanged();
+        _rowsNeedMeasure = true;
+    }
+
+    // the row of the node with this key, if it is a row (then the node is alive: it is in the tree); a layout when
+    // the content size changed
+    private void measureRowAgain(void* key) {
+        ptrdiff_t r = _rowMap.rowOfKey(key);
+        if (r >= 0 && measureRowAgainAt(r))
+            _layoutNeeded();
+    }
+
+    // measures a row again; true if the content size changed. Compares the row, not totalHeight: that would compute
+    // the tops of all rows after it on every call
+    private bool measureRowAgainAt(size_t r) {
+        int oldMax = _rowMap.maxRowWidth;
+        int oldHeight = _rowMap.height(r);
+        _rowMap.updateSize(_rowMap.node(r));
+        return _rowMap.maxRowWidth != oldMax || _rowMap.height(r) != oldHeight;
+    }
+}
+
+/**
     The content of a tree in adapter mode (#1350): draws the rows that cross the clip rectangle with the adapter's
     widget, and handles the input of all rows (the reused widget gets none).
 */
@@ -1436,7 +1577,7 @@ class TreeRowsWidget : Widget {
         // the rows as drawn: changes are applied when they are laid out. After a change of children they may show
         // destroyed items: no row gets input until then (as in item mode, #1337)
         TreeRowMap rows = _treeWidget.rowMap;
-        ptrdiff_t row = _treeWidget._rowsNeedRebuild ? -1 : rowAt(event.y);
+        ptrdiff_t row = _treeWidget.rowsController.rowsNeedRebuild ? -1 : rowAt(event.y);
         TreeNode node = row >= 0 ? rows.node(row) : null;
         TreeItem item = cast(TreeItem)node;
         switch (event.action) with (MouseAction) {
@@ -1538,20 +1679,10 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
     protected bool _needUpdateWidgetStates;
 
     // adapter mode (#1350)
-    protected TreeAdapter _adapter;
-    protected TreeRowMap _rowMap;
-    protected TreeNode[] _pendingRowUpdates; // expanded or collapsed since the last update of the rows
+    protected TreeAdapter _adapter; // change it only through the adapter property: the rows controller keeps it too
+    protected TreeRowsController _rowsController; // the rows, null without an adapter (#1362)
     /// more pending updates than this: the rows are rebuilt instead
-    enum MAX_PENDING_ROW_UPDATES = 1024;
-    protected bool _rowsNeedRebuild; // children changed (or many pending updates): rebuilt, keeping the sizes of the rows that stay
-    protected bool _rowsNeedMeasure; // all rows measured again (theme)
-    protected bool _measuredCanCollapseTopLevel; // as when the rows were measured: indentation and expanders
-    protected bool _measuredUniformRowHeight; // ditto: the adapter's heights
-    protected TreeItemMark[] _measuredMarkDefs; // ditto, a copy: console labels show the marks
-    // the items whose rows were measured as selected and as default (their style may change the size); addresses
-    // only, never dereferenced: compared with TreeRowMap keys
-    protected void* _measuredSelected;
-    protected void* _measuredDefault;
+    enum MAX_PENDING_ROW_UPDATES = TreeRowsController.MAX_PENDING_ROW_UPDATES;
 
     /// the adapter that draws the rows (#1350), null (default) for a widget per item
     @property TreeAdapter adapter() { return _adapter; }
@@ -1565,16 +1696,15 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
             return this;
         TreeAdapter old = _adapter;
         _adapter = newAdapter;
-        _pendingRowUpdates = null;
         _itemToShow = null;
         if (newAdapter) {
             contentWidget = new TreeRowsWidget(this); // destroys the item widgets
-            _rowMap = new TreeRowMap(null, &measureRow);
+            _rowsController = new TreeRowsController(() => _tree, newAdapter, &measureRow, &requestLayout);
             _needUpdateWidgets = false;
             _needUpdateWidgetStates = false;
         } else {
             contentWidget = new VerticalLayout("TREE_CONTENT");
-            _rowMap = null;
+            _rowsController = null;
             _needUpdateWidgets = true;
             _needUpdateWidgetStates = true;
         }
@@ -1585,7 +1715,10 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
     }
 
     /// the visible rows in adapter mode, null without an adapter; call `updateRows()` before using them
-    @property TreeRowMap rowMap() { return _rowMap; }
+    @property TreeRowMap rowMap() { return _rowsController ? _rowsController.rowMap : null; }
+
+    /// the rows of adapter mode and their updates (#1362), null without an adapter
+    @property TreeRowsController rowsController() { return _rowsController; }
 
     /// the row size for TreeRowMap
     protected Point measureRow(TreeNode node, int depth) {
@@ -1594,63 +1727,8 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
 
     /// apply the changes since the last call to the rows (adapter mode)
     void updateRows() {
-        if (!_rowMap)
-            return;
-        // by value: the definitions may be changed in place and set again
-        if (_tree.canCollapseTopLevel() != _measuredCanCollapseTopLevel || _tree.markDefs != _measuredMarkDefs
-                || _adapter.uniformRowHeight != _measuredUniformRowHeight) {
-            _measuredCanCollapseTopLevel = _tree.canCollapseTopLevel();
-            _measuredMarkDefs = _tree.markDefs.dup;
-            _measuredUniformRowHeight = _adapter.uniformRowHeight;
-            _adapter.onThemeChanged(); // drops the measured (uniform) height: the rows may be measured another way
-            _rowsNeedMeasure = true;
-        }
-        bool measuredAll = _rowMap.root !is _tree || _rowsNeedMeasure;
-        if (measuredAll) {
-            if (_rowMap.root !is _tree)
-                _rowMap.root = _tree; // builds and measures all rows
-            else
-                _rowMap.rebuild();
-        } else if (_rowsNeedRebuild) {
-            _rowMap.rebuild(true);
-        } else if (_pendingRowUpdates.length) {
-            _rowMap.update(_pendingRowUpdates);
-        }
-        _rowsNeedMeasure = false;
-        _rowsNeedRebuild = false;
-        _pendingRowUpdates = null;
-        // rows are measured with the selected and default styles of their items: measure the rows that got or lost one
-        void* selected = cast(void*)_tree.selectedItem; // may be destroyed (TreeItems.setDefaultItem() is kept): no dereference
-        void* def = cast(void*)_tree.defaultItem;
-        if (!measuredAll) {
-            if (selected !is _measuredSelected) {
-                measureRowAgain(_measuredSelected);
-                measureRowAgain(selected);
-            }
-            if (def !is _measuredDefault) {
-                measureRowAgain(_measuredDefault);
-                measureRowAgain(def);
-            }
-        }
-        _measuredSelected = selected;
-        _measuredDefault = def;
-    }
-
-    // the row of the node with this key, if it is a row (then the node is alive: it is in the tree); a layout when
-    // the content size changed (this may run from drawing or scrolling, without a pending layout)
-    private void measureRowAgain(void* key) {
-        ptrdiff_t r = _rowMap.rowOfKey(key);
-        if (r >= 0 && measureRowAgainAt(r))
-            requestLayout();
-    }
-
-    // measures a row again; true if the content size changed. Compares the row, not totalHeight: that would compute
-    // the tops of all rows after it on every call
-    private bool measureRowAgainAt(size_t r) {
-        int oldMax = _rowMap.maxRowWidth;
-        int oldHeight = _rowMap.height(r);
-        _rowMap.updateSize(_rowMap.node(r));
-        return _rowMap.maxRowWidth != oldMax || _rowMap.height(r) != oldHeight;
+        if (_rowsController)
+            _rowsController.updateRows();
     }
 
     protected bool _noCollapseForSingleTopLevelItem;
@@ -1713,8 +1791,7 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
 
     ~this() {
         if (inGCFinalizer()) return; // finalized by the GC: a leak, touch nothing (#975)
-        _rowMap = null;
-        _pendingRowUpdates = null;
+        _rowsController = null;
         if (_adapter) {
             destroy(_adapter);
             _adapter = null;
@@ -1819,9 +1896,8 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
     override void onThemeChanged() {
         if (_needUpdateWidgets)
             updateWidgets();
-        if (_adapter) {
-            _adapter.onThemeChanged();
-            _rowsNeedMeasure = true;
+        if (_rowsController) {
+            _rowsController.onThemeChanged();
             requestLayout();
         }
         super.onThemeChanged();
@@ -1857,10 +1933,9 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
 
     /// listener
     override void onTreeContentChange(TreeItems source) {
-        if (_adapter) {
+        if (_rowsController) {
             // the removed items may be destroyed: no pending update or mouse row may refer to them
-            _rowsNeedRebuild = true;
-            _pendingRowUpdates = null;
+            _rowsController.onContentChange();
             if (auto rows = cast(TreeRowsWidget)_contentWidget)
                 rows.resetMouseRows();
             requestLayout();
@@ -1904,26 +1979,17 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
 
     /// adapter mode: the rows below an expanded or collapsed item are updated before they are used next (#1350)
     override void onTreeRowsChange(TreeItems source, TreeItem item) {
-        if (!_adapter || _rowsNeedRebuild)
-            return;
-        if (_pendingRowUpdates.length < MAX_PENDING_ROW_UPDATES) {
-            _pendingRowUpdates ~= item;
-        } else {
-            // e.g. many changes while the tree is not laid out (hidden): one rebuild, not a growing list
-            _rowsNeedRebuild = true;
-            _pendingRowUpdates = null;
-        }
+        if (_rowsController)
+            _rowsController.onRowsChange(item);
     }
 
     /// a single item's text, icon or marks changed: update only its widget
     override void onTreeItemChange(TreeItems source, TreeItem item, bool sizeChanged) {
-        if (_adapter) {
-            // measured again also without sizeChanged: console labels show the marks
+        if (_rowsController) {
             auto rows = cast(TreeRowsWidget)_contentWidget;
             if (rows && rows._hoverNode && TreeRowMap.nodeKey(rows._hoverNode) is cast(void*)item)
                 rows.updateTooltip(); // the marks
-            ptrdiff_t r = _rowMap && _rowMap.root is _tree ? _rowMap.rowOf(item) : -1;
-            if (r >= 0 && measureRowAgainAt(r)) {
+            if (_rowsController.onItemChange(item)) {
                 requestLayout();
                 return;
             }
@@ -2020,11 +2086,12 @@ class TreeWidgetBase :  ScrollWidget, OnTreeContentChangeListener, OnTreeStateCh
     /// adapter mode: scroll to the row of an item, if it has one (#1350)
     protected void scrollToRow(TreeItem item) {
         updateRows();
-        ptrdiff_t r = _rowMap.rowOf(item);
+        TreeRowMap rowMap = _rowsController.rowMap;
+        ptrdiff_t r = rowMap.rowOf(item);
         if (r < 0)
             return;
-        int top = _rowMap.rowTop(r);
-        makeRectVisible(Rect(0, top, _rowMap.maxRowWidth, top + _rowMap.height(r)), false, true);
+        int top = rowMap.rowTop(r);
+        makeRectVisible(Rect(0, top, rowMap.maxRowWidth, top + rowMap.height(r)), false, true);
     }
 
     void clearSelection() {
@@ -2654,7 +2721,7 @@ unittest {
     // children added and removed: a rebuild that keeps the sizes; a pending collapse is in the rebuild
     a.collapse();
     TreeItem b1 = b.newChild("b1", "B1"d);
-    assert(tree._pendingRowUpdates.length == 0);
+    assert(tree._rowsController._pendingRowUpdates.length == 0);
     assert(tree.rowIds == ["a", "b", "b1", "c", "c1", "c2", "c3"] && adapter.measured == ["b1"]);
     adapter.measured = null;
     a.expand();
@@ -2666,9 +2733,9 @@ unittest {
     tree.rows.onMouseEvent(new MouseEvent(MouseAction.Move, MouseButton.None, 0, 5, cast(short)(rp.top + h + 2)));
     assert(tree.rows._hoverNode is cast(TreeNode)a1);
     a.collapse();
-    assert(tree._pendingRowUpdates.length == 1);
+    assert(tree._rowsController._pendingRowUpdates.length == 1);
     a.clear();
-    assert(tree.rows._hoverNode is null && tree._pendingRowUpdates.length == 0);
+    assert(tree.rows._hoverNode is null && tree._rowsController._pendingRowUpdates.length == 0);
     assert(tree.rowIds == ["a", "b", "b1", "c", "c1", "c3"] && adapter.measured.length == 0);
     // the rows that got or lost the selected or default style are measured again, also after a rebuild
     TreeItem oldC1 = c.child(0), oldC3 = c.child(1);
@@ -2691,7 +2758,7 @@ unittest {
         else
             b.expand();
     }
-    assert(tree._rowsNeedRebuild && tree._pendingRowUpdates.length == 0);
+    assert(tree._rowsController._rowsNeedRebuild && tree._rowsController._pendingRowUpdates.length == 0);
     assert(tree.rowIds == ["a", "b", "b1", "c", "c1", "c3"] && adapter.measured.length == 0);
     // rows of different heights (#1353): a taller row moves the rows below it
     adapter.tallId = "b1";
