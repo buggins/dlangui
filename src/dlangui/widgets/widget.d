@@ -302,8 +302,10 @@ public:
         if ((_state & State.Parent) != 0 && _parent !is null)
             return _parent.state;
         if (focusGroupFocused)
-            return _state | State.WindowFocused; // TODO:
-        return _state;
+            return _state | State.WindowFocused;
+        // a stored bit of a widget that isn't its group's root any more (re-parented, focusGroup turned off): not
+        // shown, it can't be reset through the setter (#1344 review)
+        return _state & ~State.WindowFocused;
     }
     /// override to handle focus changes
     protected void handleFocusChange(bool focused, bool receivedFocusFromKeyboard = false) {
@@ -315,10 +317,13 @@ public:
         invalidate();
         checkChange(this, checked);
     }
-    /// set new widget state (set of flags from State enum)
+    /// set new widget state (set of flags from State enum); `State.WindowFocused` is not set here: it comes from the
+    /// focus group (`focusGroupFocused`), and the stored bit stays as it is (#1344: a child that changed any flag
+    /// while its group had the window focus stored the bit and kept the focused look after the group lost it)
     @property Widget state(uint newState) {
         if ((_state & State.Parent) != 0 && _parent !is null)
             return _parent.state(newState);
+        newState = (newState & ~State.WindowFocused) | (_state & State.WindowFocused);
         if (newState != _state) {
             uint oldState = _state;
             _state = newState;
@@ -2271,4 +2276,47 @@ unittest {
     }
     assert(resourcesDestroyedByGC - before == 150); // groups, image widgets, drawables
     assert(Widget.instanceCount == widgets + 100); // still counted: leaks
+}
+
+// State.WindowFocused comes from the focus group: a child that changes other flags while its group has the window
+// focus doesn't store it, so it loses the focused look with the group (#1344)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    auto _ = useTestTheme();
+    auto group = new WidgetGroup("group");
+    scope(exit) destroy(group);
+    group.focusGroup = true;
+    auto child = new Widget("child");
+    group.addChild(child);
+    immutable uint own = child._state;
+    child.focusGroupFocused = true;
+    assert((group._state & State.WindowFocused) && (child.state & State.WindowFocused));
+    child.resetState(State.Hovered); // a flag that isn't set: no change
+    assert(child._state == own);
+    child.setState(State.Hovered);
+    assert(child._state == (own | State.Hovered));
+    child.state = child.state | State.Pressed; // as app code does
+    assert(child._state == (own | State.Hovered | State.Pressed));
+    child.resetState(State.Hovered | State.Pressed);
+    assert(child._state == own);
+    child.focusGroupFocused = false;
+    assert(!(group._state & State.WindowFocused) && !(child.state & State.WindowFocused));
+    child.setState(State.WindowFocused); // not set this way
+    assert(!(child.state & State.WindowFocused));
+    // the focus group widget keeps its own bit when it changes other flags
+    group.focusGroupFocused = true;
+    group.setState(State.Hovered).resetState(State.Hovered);
+    assert(group._state & State.WindowFocused);
+    group.resetState(State.WindowFocused); // not reset this way either
+    assert(group._state & State.WindowFocused);
+    // the group becomes part of another group, which isn't focused: its stored bit isn't shown
+    auto outer = new WidgetGroup("outer");
+    scope(exit) {
+        outer.removeChild(group); // owned by the test's scope(exit) above
+        destroy(outer);
+    }
+    outer.focusGroup = true;
+    group.focusGroup = false;
+    outer.addChild(group);
+    assert(!(group.state & State.WindowFocused) && !(child.state & State.WindowFocused));
 }
