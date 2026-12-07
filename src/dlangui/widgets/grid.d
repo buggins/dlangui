@@ -668,6 +668,13 @@ class GridWidgetBase : ScrollWidgetBase, GridModelAdapter, MenuItemActionHandler
         _cols = c + _headerCols;
         _rows = r + _headerRows;
         updateCumulativeSizes();
+        // no selected cells beyond the new size (#1371: an out of range selectCell() no longer clears them)
+        Point[] outside;
+        foreach (pt; _selection)
+            if (pt.x + _headerCols >= _cols || pt.y + _headerRows >= _rows)
+                outside ~= pt;
+        foreach (pt; outside)
+            _selection.removeKey(pt);
     }
 
     /// count of non-scrollable columns (header + fixed), at most all columns: fixedCols may be set before the
@@ -1070,21 +1077,31 @@ class GridWidgetBase : ScrollWidgetBase, GridModelAdapter, MenuItemActionHandler
     bool selectCell(int col, int row, bool makeVisible = true, GridWidgetBase source = null, bool needNotification = true) {
         if (source is null)
             source = this;
-        _selection.clear();
-        if (_col == col && _row == row)
-            return false; // same position
         if (col < _headerCols || row < _headerRows || col >= _cols || row >= _rows)
-            return false; // out of range
+            return false; // out of range: the selection stays (#1371; e.g. Up on the top row)
+        bool samePosition = _col == col && _row == row;
         if (_changedSize) updateCumulativeSizes();
         _col = col;
         _row = row;
         _lastSelectedCell = Point(col, row);
-        if (_rowSelect) {
-            _selection.insert(Point(0, row - _headerRows));
-        } else {
-            _selection.insert(Point(col - _headerCols, row - _headerRows));
+        // the selection becomes this cell, also for the current cell (#1371: a click on it emptied the selection;
+        // a multi-selection collapses to it, as for another cell)
+        Point p = _rowSelect ? Point(0, row - _headerRows) : Point(col - _headerCols, row - _headerRows);
+        bool selectionChanged = _selection.length != 1 || p !in _selection;
+        if (selectionChanged) {
+            _selection.clear();
+            _selection.insert(p);
+            invalidate(); // not for each mouse move within the current cell
         }
-        invalidate();
+        if (samePosition) {
+            if (makeVisible) {
+                calcScrollableAreaPos();
+                makeCellVisible(_col, _row);
+            }
+            if (selectionChanged && needNotification && cellSelected.assigned)
+                cellSelected(source, _col - _headerCols, _row - _headerRows);
+            return false; // the current cell didn't change
+        }
         calcScrollableAreaPos();
         if (makeVisible)
             makeCellVisible(_col, _row);
@@ -2651,6 +2668,40 @@ unittest {
     assert(grid.cellText(1, 0) == "a"d && grid.isEditing && grid.editCol == 1 && grid.editRow == 1);
     grid.cancelEdit();
     assert(!grid.isEditing);
+}
+
+// selecting the current cell again keeps it selected (a click on it emptied the selection), a position out of range
+// leaves the selection alone (Up on the top row emptied it), a multi-selection collapses to the current cell (#1371)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    auto _ = useTestTheme();
+
+    auto grid = new StringGridWidget("grid");
+    scope(exit) destroy(grid);
+    grid.resize(3, 3);
+    int notifications;
+    grid.cellSelected = delegate(GridWidgetBase source, int col, int row) { notifications++; };
+    immutable int hc = grid.headerCols, hr = grid.headerRows;
+    assert(grid.selectCell(hc + 1, hr, false));
+    assert(grid.selection.length == 1 && Point(1, 0) in grid.selection && notifications == 1);
+    assert(!grid.selectCell(hc + 1, hr, false)); // the current cell: not a change, no notification
+    assert(grid.selection.length == 1 && Point(1, 0) in grid.selection && notifications == 1);
+    assert(!grid.selectCell(hc + 1, hr - 1, false)); // out of range (above the top row)
+    assert(grid.selection.length == 1 && Point(1, 0) in grid.selection);
+    grid.handleAction(new Action(GridActions.Up)); // Up on the top row
+    assert(grid.row == 0 && grid.selection.length == 1 && Point(1, 0) in grid.selection);
+    grid.multiSelect = true;
+    grid.multiSelectCell(hc + 1, hr + 2, true);
+    assert(grid.selection.length > 1);
+    immutable int before = notifications;
+    grid.selectCell(grid.col + hc, grid.row + hr, false);
+    assert(grid.selection.length == 1 && Point(grid.col, grid.row) in grid.selection);
+    assert(notifications == before + 1); // the selection changed
+    // a smaller grid: no selected cells beyond it
+    grid.multiSelectCell(hc + 2, hr + 2, true);
+    grid.resize(2, 2);
+    foreach (pt; grid.selection)
+        assert(pt.x < 2 && pt.y < 2);
 }
 
 // fullColumnOnLeft and fullRowOnTop are separate settings (#986)
