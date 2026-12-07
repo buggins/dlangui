@@ -16,7 +16,7 @@ DlangUI is a cross-platform GUI library for the D programming language.
 - The DUB package `dlangui` was owned by **Grim Maple** (`GrimMaple`); since 2026-11-24 the owner has access again and the GitHub webhook is configured: pushed tags reach code.dlang.org automatically (then listed up to 0.21.1; check with `curl -s https://code.dlang.org/api/packages/dlangui/latest`).
 - GitHub collaborators: `and3md`, `GrimMaple`, `shiche`.
 - License: Boost 1.0 (`LICENSE.txt`). Default theme icons have their own license (`LICENSE_default_theme_icons.txt`).
-- Current version: **v0.28.0** (tagged 2026-12-06 on a3a9d635, annotated tag, release issue #1367, PR #1368; v0.27.0 on 7bc4a389 (annotated tag, release issue #1358, PR #1359); v0.26.0 on ad6bb572 (annotated tag, release issue #1328, PR #1329); v0.25.1 on 998b24cf (annotated tag, release issue #1297, PR #1298); v0.25.0 on c6423887; v0.24.0 on 994713a3; v0.23.0 on 09111f47; v0.22.0 on d0195a31; v0.21.1 on ec6ccc27; v0.21.0 on d88b9d71; v0.20.0 on 9a5ce859; v0.19.0 on 3164e4f2; v0.18.0 on 3e535fd3; v0.17.1 on 82524e8f; v0.17.0 on bb9bd515; v0.16.1 on 26460bf2; v0.16.0 on 320c3092; v0.15.0 on 67b9ea5d; v0.14.0 on 41b0cc68; v0.13.1 on 3eb2a958; v0.13.0 on 72f9e955; v0.12.1 on 4b3f9330; v0.12.0 on 6055445c, v0.11.3 on 6c4d801c, v0.11.2 on c8e72402, v0.11.1 on 78ebe5cb, v0.11.0 on d80a2043). code.dlang.org needs ~3-40 min to list a new tag (v0.23.0: ~6 min; v0.25.0, v0.25.1, v0.26.0: ~4 min; v0.27.0, v0.28.0: ~3 min). GitHub release notes start with a `## DlangUI vX.Y.Z` heading (the release issue holds the same notes). `views/DLANGUI_VERSION` must be updated by hand before tagging.
+- Current version: **v0.29.0** (tagged 2026-12-07 on 7ebdbd49, annotated tag, release issue #1382, PR #1383; v0.28.0 on a3a9d635 (annotated tag, release issue #1367, PR #1368); v0.27.0 on 7bc4a389 (annotated tag, release issue #1358, PR #1359); v0.26.0 on ad6bb572 (annotated tag, release issue #1328, PR #1329); v0.25.1 on 998b24cf (annotated tag, release issue #1297, PR #1298); v0.25.0 on c6423887; v0.24.0 on 994713a3; v0.23.0 on 09111f47; v0.22.0 on d0195a31; v0.21.1 on ec6ccc27; v0.21.0 on d88b9d71; v0.20.0 on 9a5ce859; v0.19.0 on 3164e4f2; v0.18.0 on 3e535fd3; v0.17.1 on 82524e8f; v0.17.0 on bb9bd515; v0.16.1 on 26460bf2; v0.16.0 on 320c3092; v0.15.0 on 67b9ea5d; v0.14.0 on 41b0cc68; v0.13.1 on 3eb2a958; v0.13.0 on 72f9e955; v0.12.1 on 4b3f9330; v0.12.0 on 6055445c, v0.11.3 on 6c4d801c, v0.11.2 on c8e72402, v0.11.1 on 78ebe5cb, v0.11.0 on d80a2043). code.dlang.org needs ~3-40 min to list a new tag (v0.23.0: ~6 min; v0.25.0, v0.25.1, v0.26.0: ~4 min; v0.27.0, v0.28.0: ~3 min; v0.29.0: ~4 min). GitHub release notes start with a `## DlangUI vX.Y.Z` heading (the release issue holds the same notes). `views/DLANGUI_VERSION` must be updated by hand before tagging.
 - Design is mostly inspired by the Android UI API: two-phase layout (measure, then layout), styles and themes,
   nine-patch images, XML state drawables, `layoutWidth`/`layoutHeight` set to `FILL_PARENT`/`WRAP_CONTENT`, and `layoutWeight`.
 - The library started as a D port, with heavy refactoring, of the C++ OpenGL UI framework from the Cool Reader project.
@@ -66,6 +66,8 @@ DlangUI is a cross-platform GUI library for the D programming language.
   dlang-community/D-Scanner -L 3`) and move CI, `dscanner.ini` and this note to it when 0.16.0 is out.
   DUB packages are cached (`actions/cache`, key: OS, compiler, hash of all `dub.json`, month), so code.dlang.org
   outages only matter on a cold cache; then rerun the failed jobs (`gh run rerun <id> --failed`).
+  The macOS job is often cancelled after 15 min without any step (no macOS runner free; Dec 2026): not a test
+  failure, rerun it the same way. A run can also fail at once with `startup_failure` (no jobs): rerun it.
 - Code style: follow the [D Style](https://dlang.org/dstyle.html) (see `CODING_STYLE.md`).
   - Indent with 4 spaces, never tabs.
   - Class names are `CamelCase`. Methods and properties are `camelCase`. Private and protected fields are `_camelCase`.
@@ -442,7 +444,7 @@ Widget catalog, by module:
 | `editors.d` | EditLine, EditBox, LogWidget, SpinCtrl, FindPanel; EditWidgetBase uses `core/editable.d` (EditableContent, undo, syntax highlight hooks) |
 | `srcedit.d` | SourceEdit (code editor) |
 | `lists.d` | ListWidget, StringListWidget, ListAdapter family |
-| `grid.d` | GridWidgetBase, StringGridWidget, adapters |
+| `grid.d` | GridWidgetBase, StringGridWidget, adapters; in-place cell editing (`cellEditEnd` enables it, F2/`editCell()`; one `EditLine` child, created at the first edit, Gone between edits; #1372); selection: `selectCell()` keeps the current cell selected (#1371), with `rowSelect` rows are stored as `Point(0, row)` (`selectCurrentOnly()`, #1374) |
 | `tree.d` | TreeWidget, TreeItem; adapter mode for large trees (TreeAdapter, TreeItemsAdapter; rows from `core/treerows.d` TreeRowMap; #1347, #1350); TreeRowsController (the rows of adapter mode, shared with the tree grid; #1362) |
 | `treegrid.d` | TreeGridWidget (a grid whose rows are a tree's visible rows, the tree in any column), TreeGridItem, TreeGridCell, TreeGridCellAdapter, TreeGridCellWidgetAdapter (cells drawn by widgets, cell clicks) (#307, #1365) |
 | `tabs.d` | TabWidget, TabControl, TabHost |
