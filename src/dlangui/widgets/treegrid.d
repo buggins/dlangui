@@ -373,9 +373,7 @@ class TreeGridWidget : StringGridWidgetBase, OnTreeContentChangeListener, OnTree
         int newRow = r >= 0 ? cast(int)r + _headerRows : -1;
         if (newRow != _row) {
             _row = newRow;
-            _selection.clear();
-            if (newRow >= 0)
-                _selection.insert(Point(_rowSelect ? 0 : _col - _headerCols, newRow - _headerRows));
+            selectCurrentOnly(); // (empty without a selected row)
         }
         // the edited cell follows its node's row; editing is cancelled when the node is no longer a row (#1372)
         if (isEditing) {
