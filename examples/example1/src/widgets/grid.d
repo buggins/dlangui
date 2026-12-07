@@ -26,7 +26,7 @@ class GridExample : VerticalLayout
         grid.selectCell(4, 6, false);
         // cells are edited in place: F2, Enter applies, Escape cancels (#1372)
         grid.cellEditEnd = delegate(GridWidgetBase source, int col, int row, dstring text) {
-            grid.setCellText(col, row, text);
+            grid.setCellText(col, row, UIString.fromRaw(text));
             return true;
         };
         // create sample grid content

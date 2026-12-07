@@ -27,7 +27,7 @@ grid.selectCell(4, 6, false);
 // create sample grid content
 for (int y = 0; y < grid.rows; y++) {
     for (int x = 0; x < grid.cols; x++) {
-        grid.setCellText(x, y, "cell("d ~ to!dstring(x + 1) ~ ","d ~ to!dstring(y + 1) ~ ")"d);
+        grid.setCellText(x, y, UIString.fromRaw("cell("d ~ to!dstring(x + 1) ~ ","d ~ to!dstring(y + 1) ~ ")"d));
     }
     grid.setRowTitle(y, to!dstring(y + 1));
 }
@@ -523,10 +523,18 @@ class GridWidgetBase : ScrollWidgetBase, GridModelAdapter, MenuItemActionHandler
     @property GridWidgetBase multiSelect(bool flg) {
         _multiSelect = flg;
         if (!_multiSelect) {
-            _selection.clear();
-            _selection.insert(Point(_col - _headerCols, _row - _headerRows));
+            selectCurrentOnly();
+            invalidate();
         }
         return this;
+    }
+
+    /// the selection: the current cell, or its row with `rowSelect` (as `selectCell()` stores it; #1374); empty if
+    /// there is no current cell (no rows, a tree grid without a selected item, a grid made smaller)
+    protected void selectCurrentOnly() {
+        _selection.clear();
+        if (_col >= _headerCols && _col < _cols && _row >= _headerRows && _row < _rows)
+            _selection.insert(Point(_rowSelect ? 0 : _col - _headerCols, _row - _headerRows));
     }
 
     /// when true, allows only select the whole row
@@ -534,11 +542,11 @@ class GridWidgetBase : ScrollWidgetBase, GridModelAdapter, MenuItemActionHandler
         return _rowSelect;
     }
     @property GridWidgetBase rowSelect(bool flg) {
+        bool changed = flg != _rowSelect;
         _rowSelect = flg;
-        if (_rowSelect) {
-            _selection.clear();
-            _selection.insert(Point(_col - _headerCols, _row - _headerRows));
-        }
+        // on: the current row only (also when it was on); turned off: the current cell, not the row's first (#1374)
+        if (flg || changed)
+            selectCurrentOnly();
         invalidate();
         return this;
     }
@@ -2563,8 +2571,8 @@ unittest {
     auto grid = new StringGridWidget("grid");
     scope(exit) destroy(grid);
     grid.resize(3, 3);
-    grid.setCellText(1, 0, "one"d);
-    grid.setCellText(2, 1, "two"d);
+    grid.setCellText(1, 0, UIString.fromRaw("one"d));
+    grid.setCellText(2, 1, UIString.fromRaw("two"d));
     immutable int hc = grid.headerCols, hr = grid.headerRows;
     void key(Widget w, uint keyCode) {
         w.onKeyEvent(new KeyEvent(KeyAction.KeyDown, keyCode, 0));
@@ -2578,7 +2586,7 @@ unittest {
     grid.cellEditEnd = delegate(GridWidgetBase source, int col, int row, dstring text) {
         applied ~= text.to!string;
         if (accept)
-            (cast(StringGridWidget)source).setCellText(col, row, text);
+            (cast(StringGridWidget)source).setCellText(col, row, UIString.fromRaw(text));
         return accept;
     };
     grid.cellEditStart = delegate(GridWidgetBase source, int col, int row, EditLine editor) {
@@ -2657,7 +2665,7 @@ unittest {
 
     // a handler that starts editing the next cell: that edit stays open (review of #1372)
     grid.cellEditEnd = delegate(GridWidgetBase source, int col, int row, dstring text) {
-        grid.setCellText(col, row, text);
+        grid.setCellText(col, row, UIString.fromRaw(text));
         if (row + 1 < grid.rows)
             grid.editCell(col, row + 1);
         return true;
@@ -2702,6 +2710,44 @@ unittest {
     grid.resize(2, 2);
     foreach (pt; grid.selection)
         assert(pt.x < 2 && pt.y < 2);
+}
+
+// the rowSelect and multiSelect setters select the current row with rowSelect, else the current cell (#1374: the cell
+// was stored, but rows are selected as Point(0, row), so the row wasn't drawn as selected)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    auto _ = useTestTheme();
+    auto grid = new StringGridWidget("grid");
+    scope(exit) destroy(grid);
+    grid.resize(4, 4);
+    immutable int hc = grid.headerCols, hr = grid.headerRows;
+    grid.selectCell(hc + 2, hr + 1, false);
+    assert(grid.selection.length == 1 && Point(2, 1) in grid.selection);
+    grid.rowSelect = true;
+    assert(grid.selection.length == 1 && Point(0, 1) in grid.selection);
+    grid.rowSelect = false;
+    assert(grid.selection.length == 1 && Point(2, 1) in grid.selection);
+    grid.multiSelect = true;
+    grid.multiSelectCell(hc + 3, hr + 3, true);
+    assert(grid.selection.length > 1);
+    grid.multiSelect = false;
+    assert(grid.selection.length == 1 && Point(grid.col, grid.row) in grid.selection);
+    grid.rowSelect = true;
+    grid.multiSelect = true;
+    grid.multiSelectCell(hc + 1, hr + 2, true);
+    assert(grid.selection.length > 1);
+    grid.rowSelect = true; // already on: still collapses to the current row, as before
+    assert(grid.selection.length == 1 && Point(0, grid.row) in grid.selection);
+    grid.multiSelectCell(hc + 1, hr + 3, true);
+    grid.multiSelect = false;
+    assert(grid.selection.length == 1 && Point(0, grid.row) in grid.selection);
+    // no current cell: nothing selected (not a cell outside the grid)
+    auto empty = new StringGridWidget("empty");
+    scope(exit) destroy(empty);
+    empty.rowSelect = true;
+    empty.rowSelect = false;
+    empty.multiSelect = false;
+    assert(empty.selection.length == 0);
 }
 
 // fullColumnOnLeft and fullRowOnTop are separate settings (#986)
