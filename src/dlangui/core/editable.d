@@ -723,7 +723,8 @@ class EditableContent {
         return res;
     }
 
-    /// call listener to say that whole content is replaced e.g. by loading from file
+    /// call listener to say that whole content is replaced e.g. by loading from file; also highlights all lines
+    /// (clears and re-computes their token props: the token prop array must have one entry per line; #1340)
     void notifyContentReplaced() {
         clearEditMarks();
         TextRange rangeBefore;
@@ -803,15 +804,13 @@ class EditableContent {
         if (_multiline) {
             _lines = splitDString(newContent);
             _tokenProps.length = _lines.length;
-            updateTokenProps(0, cast(int)_lines.length);
         } else {
             _lines.length = 1;
             _lines[0] = replaceEolsWithSpaces(newContent);
             _tokenProps.length = 1;
-            updateTokenProps(0, cast(int)_lines.length);
         }
         clearEditMarks();
-        notifyContentReplaced();
+        notifyContentReplaced(); // highlights all lines (once: #1340)
         return this;
     }
 
@@ -1084,8 +1083,12 @@ class EditableContent {
     void handleContentChange(EditOperation op, ref TextRange rangeBefore, ref TextRange rangeAfter, Object source) {
         if (op.action != EditAction.SaveContent)
             newRevision();
-        // update highlight if necessary
-        updateTokenProps(rangeAfter.start.line, rangeAfter.end.line + 1);
+        // update highlight if necessary: all lines of a new content (load(), the text setter; #1340: only the first
+        // line was passed, which a highlighter that uses the range left the rest unhighlighted)
+        if (op.action == EditAction.ReplaceContent)
+            updateTokenProps(0, cast(int)_lines.length);
+        else
+            updateTokenProps(rangeAfter.start.line, rangeAfter.end.line + 1);
         LineIcon[] moved;
         LineIcon[] removed;
         if (_lineIcons.updateLinePositions(rangeBefore, rangeAfter, moved, removed)) {
@@ -1916,8 +1919,7 @@ class EditableContent {
                 return false;
             }
             _lines = decoded.lines;
-            _tokenProps.length = _lines.length;
-            clearTokenProps(0, cast(int)_lines.length);
+            _tokenProps.length = _lines.length; // highlighted by notifyContentReplaced() (#1340)
             // EOF; an empty file has no lines, but content needs at least one
             ensureLineExists();
             _format = decoded.format;
@@ -3286,4 +3288,51 @@ unittest {
     content.syntaxSupport = new DMLSyntaxSupport("");
     content.text = "d"d;
     assert(content.lineTokenProps(0).length == 1 && content.editMarks.length == 1);
+}
+
+// a new content (load(), the text setter) is highlighted once, all lines, also by a highlighter that uses the
+// changed range; an edit passes its lines (#1340)
+unittest {
+    import dlangui.core.streams : MemoryInputStream;
+    static class RangeSyntax : SyntaxSupport {
+        EditableContent _content;
+        int[2][] calls;
+        @property EditableContent content() { return _content; }
+        @property SyntaxSupport content(EditableContent content) { _content = content; return this; }
+        void updateHighlight(dstring[] lines, TokenPropString[] props, int changeStartLine, int changeEndLine) {
+            calls ~= [changeStartLine, changeEndLine];
+            foreach (i; changeStartLine .. changeEndLine)
+                foreach (ref p; props[i])
+                    p = TokenCategory.Keyword;
+        }
+        @property bool supportsToggleLineComment() { return false; }
+        bool canToggleLineComment(TextRange range) { return false; }
+        void toggleLineComment(TextRange range, Object source) {}
+        @property bool supportsToggleBlockComment() { return false; }
+        bool canToggleBlockComment(TextRange range) { return false; }
+        void toggleBlockComment(TextRange range, Object source) {}
+        TextPosition findPairedBracket(TextPosition p) { return p; }
+        bool supportsSmartIndents() { return false; }
+        void applySmartIndent(EditOperation op, Object source) {}
+    }
+    auto content = new EditableContent(true);
+    auto syntax = new RangeSyntax;
+    content.syntaxSupport = syntax;
+    bool allHighlighted() {
+        foreach (i; 0 .. content.length)
+            foreach (p; content.lineTokenProps(i))
+                if (p != TokenCategory.Keyword)
+                    return false;
+        return true;
+    }
+    syntax.calls = null;
+    assert(content.load(new MemoryInputStream(cast(ubyte[])"a b\nc d\ne f\n".dup), "t.txt"));
+    assert(content.length == 3 && syntax.calls == [[0, 3]] && allHighlighted());
+    syntax.calls = null;
+    content.text = "x\ny\nz\nw"d;
+    assert(syntax.calls == [[0, 4]] && allHighlighted()); // once (it was twice)
+    syntax.calls = null;
+    auto op = new EditOperation(EditAction.Replace, TextRange(TextPosition(2, 0), TextPosition(2, 1)), ["zz"d]);
+    assert(content.performOperation(op, null));
+    assert(syntax.calls == [[2, 3]] && allHighlighted());
 }
