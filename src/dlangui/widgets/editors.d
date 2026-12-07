@@ -1155,7 +1155,15 @@ class EditWidgetBase : ScrollWidgetBase, EditableContentListener, MenuItemAction
             return;
         if (!smartIndents && !smartIndentsAfterPaste)
             return;
-        _content.applySmartIndent(operation, this);
+        try {
+            _content.applySmartIndent(operation, this);
+        } catch (Exception e) {
+            // the indent is optional: the edit is applied, and the listeners after this editor must still hear of
+            // it (#1376: the exception went up through the outer edit's performOperation). It may also come from a
+            // content listener of the indent edit, which the syntax support performs itself: logged with its type
+            // and trace
+            Log.e("smart indent failed: ", e);
+        }
     }
 
     override void onContentChange(EditableContent content, EditOperation operation, ref TextRange rangeBefore, ref TextRange rangeAfter, Object source) {
@@ -6389,4 +6397,38 @@ unittest {
     assert(!keepsExternalChangeMessage(R.notifyConflict, R.notifyChanged, true));
     assert(!keepsExternalChangeMessage(R.notifyDeleted, R.notifyConflict, true));
     assert(!keepsExternalChangeMessage(R.none, R.notifyConflict, true));
+}
+
+// an exception from the smart indent doesn't escape the editor's content change handling: the edit stays, later
+// listeners hear of it, the caller gets no exception (#1376)
+unittest {
+    import dlangui.dml.dmlhighlight : DMLSyntaxSupport;
+    import dlangui.graphics.fonts : FontManager;
+    import dlangui.widgets.styles : useTestTheme;
+    import dlangui.widgets.tree : TreeTestFonts;
+    if (FontManager.instance !is null)
+        return; // the editor needs a font manager: the test's own (it would leak a set one)
+    FontManager.instance = new TreeTestFonts.TestFontManager;
+    scope(exit) FontManager.instance = null;
+    auto _ = useTestTheme();
+
+    static class ThrowingSyntax : DMLSyntaxSupport {
+        int calls;
+        this() { super(""); }
+        override void applySmartIndent(EditOperation op, Object source) {
+            calls++;
+            throw new Exception("indent failed");
+        }
+    }
+    auto editor = new EditBox("editor");
+    scope(exit) destroy(editor);
+    auto syntax = new ThrowingSyntax;
+    editor.content.syntaxSupport = syntax;
+    editor.smartIndents = true;
+    int notified;
+    editor.content.contentChanged.connect(delegate(EditableContent c, EditOperation op, ref TextRange before,
+            ref TextRange after, Object source) { notified++; }); // after the editor
+    auto enter = new EditOperation(EditAction.Replace, TextRange(TextPosition(0, 0), TextPosition(0, 0)), [""d, ""d]);
+    assert(editor.content.performOperation(enter, editor));
+    assert(syntax.calls == 1 && notified == 1 && editor.content.length == 2);
 }
