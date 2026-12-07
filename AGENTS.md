@@ -134,8 +134,9 @@ There are no GUI or integration tests. Testing tips:
   (#987, PR #994; sets the default theme only if none is set, removes it at scope end). `ScrollBar.measure()` loads
   images and crashes without the image cache: lay out without measuring, or use a test subclass with a fixed `measure()`
   (scroll.d #985 test).
-- Editors (EditBox, EditLine) can't be created in unittests: there is no `FontManager.instance`, and setting the
-  text measures it (segfault in `Style.font`). Put the logic into static functions and test those (#1145:
+- Editors (EditBox, EditLine) need a `FontManager.instance` in unittests (setting the text measures it; without one:
+  segfault in `Style.font`): use the test font manager of tree.d (`TreeTestFonts.TestFontManager`, see below;
+  grid.d #1372 and editors.d #1376 tests), or put the logic into static functions and test those (#1145:
   `forEachLineMatch`, `currentMatchIndex`, `nextMatchIndex`). Tests that need drawables swap in a temporary
   `_drawableCache`/`_imageCache` (resources.d tests, #1160); ImageCache doesn't exist in console builds.
   `SourceEdit` crashes already in its constructor (checked for #1291); test `EditableContent` directly.
