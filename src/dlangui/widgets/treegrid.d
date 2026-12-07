@@ -377,7 +377,44 @@ class TreeGridWidget : StringGridWidgetBase, OnTreeContentChangeListener, OnTree
             if (newRow >= 0)
                 _selection.insert(Point(_rowSelect ? 0 : _col - _headerCols, newRow - _headerRows));
         }
+        // the edited cell follows its node's row; editing is cancelled when the node is no longer a row (#1372)
+        if (isEditing) {
+            ptrdiff_t er = _editKey ? map.rowOfKey(_editKey) : -1;
+            if (er < 0)
+                closeCellEditor(true);
+            else
+                _editRow = cast(int)er;
+        }
         invalidate();
+    }
+
+    // in-place editing (#1372)
+
+    /// the node of the edited row, as `TreeRowMap.nodeKey()` gives it
+    private void* _editKey;
+
+    /// edits a cell in place (see `GridWidgetBase.editCell()`); `nodeAt(row)` gives the row's node in the handlers.
+    /// The cell follows its row when rows are inserted or removed above it, editing is cancelled when the row goes
+    override bool editCell(int col, int row) {
+        updateRows(); // the current rows
+        return super.editCell(col, row);
+    }
+
+    // Enter: the handler gets the edited node's current row (or editing is cancelled if the node went)
+    override protected void commitCellEdit() {
+        updateRows();
+        super.commitCellEdit();
+    }
+
+    override protected void onCellEditStarted() {
+        TreeNode node = nodeAt(_editRow);
+        _editKey = node ? TreeRowMap.nodeKey(node) : null;
+    }
+
+    // a row count change in updateRows() is handled there: the edited row is looked up by its node
+    override protected void cancelEditOnResize() {
+        if (!_inUpdateRows)
+            super.cancelEditOnResize();
     }
 
     // scroll to the row of the item with this key now, or after the next layout while one is pending
@@ -646,6 +683,8 @@ class TreeGridWidget : StringGridWidgetBase, OnTreeContentChangeListener, OnTree
     }
 
     override bool onKeyEvent(KeyEvent event) {
+        if (event.action == KeyAction.KeyDown && event.keyCode == KeyCode.F2)
+            updateRows(); // F2 edits the current cell: its current row
         // Space on a cell the cell widget adapter handles: a click at its center
         if (event.action == KeyAction.KeyDown && event.keyCode == KeyCode.SPACE && !event.hasModifiers
                 && _cellWidgetAdapter) {
@@ -1188,4 +1227,74 @@ unittest {
     assert(grid.rowHeight(grid.headerRows + 1) == treeRowHeight);
     grid.click(center(0, 3)); // text cells again: the grid's selection
     assert(grid.items.selectedItem is b);
+}
+
+// in-place editing in a tree grid (#1372): the handlers get the row's node; the edited cell follows its node's row
+// when rows are removed above it; editing is cancelled when the node is no longer a row
+unittest {
+    import dlangui.widgets.editors : EditLine;
+    import dlangui.widgets.styles : useTestTheme;
+    import dlangui.widgets.tree : TreeTestFonts, TreeTestAdapter;
+    if (FontManager.instance !is null)
+        return; // the test needs its own font manager
+    FontManager.instance = new TreeTestFonts.TestFontManager;
+    scope(exit) FontManager.instance = null;
+    auto _ = useTestTheme();
+
+    auto grid = new TestGrid;
+    scope(exit) destroy(grid);
+    grid.treeAdapter = new TreeTestAdapter;
+    grid.cols = 2;
+    grid.treeColumn = 0;
+    auto a = new TreeGridItem("a", "A"d, [""d, "1"d]);
+    grid.items.addChild(a);
+    a.newGridChild("a1", "A1"d, [""d, "2"d]);
+    auto b = new TreeGridItem("b", "B"d, [""d, "3"d]);
+    grid.items.addChild(b);
+    grid.relayout();
+    assert(grid.ids == ["a", "a1", "b"]);
+    string started;
+    dstring applied;
+    grid.cellEditStart = delegate(GridWidgetBase source, int col, int row, EditLine editor) {
+        started = (cast(TreeItem)(cast(TreeGridWidget)source).nodeAt(row)).id;
+        return col == 1; // the values only
+    };
+    grid.cellEditEnd = delegate(GridWidgetBase source, int col, int row, dstring text) {
+        auto item = cast(TreeGridItem)(cast(TreeGridWidget)source).nodeAt(row);
+        item.setCell(col, TreeGridCell(text));
+        applied = text;
+        return true;
+    };
+    assert(!grid.editCell(0, 2)); // the tree column: refused by the handler
+    assert(grid.editCell(1, 2) && started == "b" && grid.cellEditor.text == "3"d);
+    // a's children are hidden: b moves up, still edited
+    a.collapse();
+    grid.updateRows();
+    assert(grid.ids == ["a", "b"] && grid.isEditing && grid.editRow == 1);
+    grid.cellEditor.text = "4"d;
+    grid.cellEditor.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.RETURN, 0));
+    grid.cellEditor.onKeyEvent(new KeyEvent(KeyAction.KeyUp, KeyCode.RETURN, 0));
+    assert(applied == "4"d && !grid.isEditing && b.cell(1).text.value == "4"d);
+    // F2 and Enter while the rows aren't updated yet: b's current row (review of #1372)
+    a.expand();
+    grid.updateRows();
+    grid.selectCell(1, grid.headerRows + 2);
+    assert(grid.ids == ["a", "a1", "b"] && grid.row == 2);
+    a.collapse(); // b is at row 1 now
+    grid.key(KeyCode.F2);
+    assert(grid.isEditing && started == "b" && grid.editRow == 1 && grid.cellEditor.text == "4"d);
+    auto c = new TreeGridItem("c", "C"d, [""d, "0"d]);
+    grid.items.addChild(c, 0); // b is at row 2 now; the rows are rebuilt at the next update
+    grid.cellEditor.text = "5"d;
+    grid.cellEditor.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.RETURN, 0));
+    grid.cellEditor.onKeyEvent(new KeyEvent(KeyAction.KeyUp, KeyCode.RETURN, 0));
+    assert(applied == "5"d && !grid.isEditing && b.cell(1).text.value == "5"d);
+    destroy(grid.items.removeChild(c));
+    grid.updateRows();
+    assert(grid.ids == ["a", "b"]);
+    // b removed while edited: cancelled
+    assert(grid.editCell(1, 1));
+    destroy(grid.items.removeChild(b));
+    grid.updateRows();
+    assert(grid.ids == ["a"] && !grid.isEditing);
 }

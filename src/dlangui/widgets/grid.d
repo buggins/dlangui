@@ -57,6 +57,7 @@ import dlangui.widgets.widget;
 import dlangui.widgets.controls;
 import dlangui.widgets.scroll;
 import dlangui.widgets.menu;
+import dlangui.widgets.editors : EditLine, EditWidgetBase;
 import std.conv;
 import std.container.rbtree;
 import std.algorithm : equal, max, min;
@@ -273,6 +274,23 @@ interface HeaderCellClickHandler {
     void onHeaderCellClick(GridWidgetBase source, int col, int row);
 }
 
+/**
+    In-place editing starts in the cell (`col`, `row`, without the header cells) (#1372): return false if the cell
+    can't be edited. `editor` holds the cell's text (selected); the handler may change it, or the editor's properties.
+*/
+interface CellEditStartHandler {
+    bool onCellEditStart(GridWidgetBase source, int col, int row, EditLine editor);
+}
+
+/**
+    Enter was pressed in the editor of the cell (`col`, `row`, without the header cells) with `text` (#1372): apply
+    the value (set the cell, start an assignment) and return true to close the editor, or false to keep it open
+    (an invalid value). The grid must not be destroyed here.
+*/
+interface CellEditEndHandler {
+    bool onCellEditEnd(GridWidgetBase source, int col, int row, dstring text);
+}
+
 /// Abstract grid widget
 class GridWidgetBase : ScrollWidgetBase, GridModelAdapter, MenuItemActionHandler {
     /// Callback to handle selection change
@@ -286,6 +304,15 @@ class GridWidgetBase : ScrollWidgetBase, GridModelAdapter, MenuItemActionHandler
 
     /// Callback for handling header cell click
     Listener!HeaderCellClickHandler headerCellClicked;
+
+    /**
+        In-place editing of cells (#1372): F2 or `editCell()` opens an editor over the current cell, Enter applies the
+        text through `cellEditEnd`, Escape or the focus moving elsewhere cancels. Cells are edited only while
+        `cellEditEnd` is assigned; `cellEditStart` may refuse a cell or change the text to edit.
+    */
+    Listener!CellEditStartHandler cellEditStart;
+    /// ditto
+    Listener!CellEditEndHandler cellEditEnd;
 
     protected CustomGridCellAdapter _customCellAdapter;
 
@@ -628,6 +655,7 @@ class GridWidgetBase : ScrollWidgetBase, GridModelAdapter, MenuItemActionHandler
     void resize(int c, int r) {
         if (c == cols && r == rows)
             return;
+        cancelEditOnResize();
         _changedSize = true;
         _colWidths.length = c + _headerCols;
         for (int i = _cols; i < c + _headerCols; i++) {
@@ -1074,6 +1102,212 @@ class GridWidgetBase : ScrollWidgetBase, GridModelAdapter, MenuItemActionHandler
         if (cellActivated.assigned)
             cellActivated(this, this.col, this.row);
         return true;
+    }
+
+    // in-place editing (#1372)
+
+    /// the editor: a child created at the first edit, kept (hidden) between edits: it is never destroyed while it
+    /// handles its own keys or focus change
+    protected EditLine _cellEditor;
+    /// the cell being edited (without the header cells), -1 when no cell is edited
+    protected int _editCol = -1, _editRow = -1;
+    /// the key up of the Escape that cancelled editing: not passed on (e.g. to a dialog, which would close)
+    private bool _swallowEscapeUp;
+    /// counts the edits started: a handler may start the next edit (e.g. the cell below)
+    private uint _editSerial;
+
+    /// the editor's mouse area is its visible part: not under the fixed rows and columns, not outside its cell
+    private static class CellEditLine : EditLine {
+        Rect visibleRect;
+        this(string ID) { super(ID); }
+        override bool isPointInside(int x, int y) {
+            return super.isPointInside(x, y) && visibleRect.isPointInside(x, y);
+        }
+    }
+
+    /// true while a cell is edited
+    @property bool isEditing() const { return _editCol >= 0; }
+    /// the column of the cell being edited (without the header columns), -1 if none
+    @property int editCol() const { return _editCol; }
+    /// the row of the cell being edited (without the header rows), -1 if none
+    @property int editRow() const { return _editRow; }
+    /// the editor (null before the first edit); its text, for tests and handlers
+    @property EditLine cellEditor() { return _cellEditor; }
+
+    /**
+        Edits the cell (`col`, `row`, without the header cells) in place: selects it, opens the editor with the
+        cell's text selected and gives it the focus. Returns false if editing isn't enabled (`cellEditEnd`), the cell
+        is out of range or `cellEditStart` refused it. Another cell being edited is cancelled first.
+    */
+    bool editCell(int col, int row) {
+        if (!cellEditEnd.assigned || col < 0 || row < 0 || col + _headerCols >= _cols || row + _headerRows >= _rows)
+            return false;
+        if (isEditing)
+            closeCellEditor(false);
+        if (_col != col + _headerCols || _row != row + _headerRows)
+            selectCell(col + _headerCols, row + _headerRows); // (not for the current cell: keeps a multi-selection)
+        if (!_cellEditor) {
+            _cellEditor = new CellEditLine("GRID_CELL_EDITOR");
+            _cellEditor.visibility = Visibility.Gone;
+            _cellEditor.enterKey = delegate(EditWidgetBase editor) {
+                commitCellEdit();
+                return true;
+            };
+            _cellEditor.focusChange = delegate(Widget w, bool focused) {
+                // a click elsewhere or another window: cancelled, not applied (#1372)
+                if (!focused && isEditing)
+                    closeCellEditor(false);
+                return true;
+            };
+            addChild(_cellEditor);
+        }
+        updateCellEditorStyle();
+        _cellEditor.text = cellEditText(col, row);
+        if (cellEditStart.assigned && !cellEditStart(this, col, row, _cellEditor)) {
+            if (_cellEditor.focused)
+                setFocus(); // a cancelled edit's focus: not left on the hidden editor
+            return false;
+        }
+        _editCol = col;
+        _editRow = row;
+        _editSerial++;
+        onCellEditStarted();
+        _cellEditor.visibility = Visibility.Visible;
+        layoutCellEditor();
+        _cellEditor.selectAll();
+        _cellEditor.setFocus();
+        invalidate();
+        return true;
+    }
+
+    /// cancels editing: the cell keeps its value, the grid gets the focus back
+    void cancelEdit() {
+        closeCellEditor(true);
+    }
+
+    /// the text to edit in a cell (without the header cells): none here, the cell text in string grids
+    protected dstring cellEditText(int col, int row) {
+        return null;
+    }
+
+    /// called when editing of the cell `_editCol`, `_editRow` started (e.g. to remember what the row shows)
+    protected void onCellEditStarted() {
+    }
+
+    /// Enter in the editor: the handler applies the text, the editor closes if it accepts it (the edit is cancelled
+    /// if the handler was removed while editing)
+    protected void commitCellEdit() {
+        if (!isEditing)
+            return;
+        uint serial = _editSerial;
+        if (cellEditEnd.assigned && !cellEditEnd(this, _editCol, _editRow, _cellEditor.text))
+            return; // kept open
+        if (serial == _editSerial)
+            closeCellEditor(true); // (not another edit the handler started)
+    }
+
+    /// closes the editor; `focusGrid`: the grid gets the focus (not when the focus moved elsewhere)
+    protected void closeCellEditor(bool focusGrid) {
+        if (!isEditing)
+            return;
+        _editCol = _editRow = -1; // first: the focus change below doesn't cancel again
+        bool hadFocus = _cellEditor.focused;
+        if (focusGrid && hadFocus)
+            setFocus();
+        _cellEditor.visibility = Visibility.Gone;
+        invalidate();
+    }
+
+    /// the edit line's look without its frame and margins, so that it fits a row: the theme's edit background, a
+    /// small padding
+    protected void updateCellEditorStyle() {
+        _cellEditor.styleId = STYLE_EDIT_LINE;
+        _cellEditor.backgroundColor(_cellEditor.style.customColor("edit_background", 0xFFFFFF))
+            .margins(Rect(0, 0, 0, 0)).padding(makePointSize(Rect(1, 0, 1, 0))).minWidth(0).minHeight(0)
+            .alignment(Align.Left | Align.VCenter);
+    }
+
+    /// the edited cell's rectangle in window coordinates
+    protected Rect cellEditorCellRect() {
+        if (_changedSize) updateCumulativeSizes();
+        Rect rc = cellRect(_editCol + _headerCols, _editRow + _headerRows);
+        rc.moveBy(_clientRect.left, _clientRect.top);
+        return rc;
+    }
+
+    /// lays out the editor over its cell: the cell's width, centered at its own height (as EditLine aligns itself);
+    /// its visible part: the cell, without the fixed rows and columns if the cell scrolls
+    protected void layoutCellEditor() {
+        if (!isEditing)
+            return;
+        Rect rc = cellEditorCellRect();
+        if (rc != _cellEditorCell || _cellEditor.needLayout) {
+            _cellEditorCell = rc;
+            _cellEditor.measure(rc.width, rc.height);
+            _cellEditor.layout(rc);
+        }
+        Rect clip = _clientRect;
+        Point ns = nonScrollAreaPixels;
+        if (_editCol + _headerCols >= nonScrollCols)
+            clip.left = min(clip.right, clip.left + ns.x);
+        if (_editRow + _headerRows >= nonScrollRows)
+            clip.top = min(clip.bottom, clip.top + ns.y);
+        if (!clip.intersect(rc))
+            clip = Rect.init;
+        (cast(CellEditLine)_cellEditor).visibleRect = clip;
+    }
+    /// the cell rectangle the editor was laid out in
+    private Rect _cellEditorCell;
+
+    /// cancels editing when the rows or columns change: the edited cell may show something else now
+    protected void cancelEditOnResize() {
+        if (isEditing)
+            closeCellEditor(true);
+    }
+
+    /// Escape cancels editing (keys the editor doesn't take come here); F2 edits the current cell
+    override bool onKeyEvent(KeyEvent event) {
+        if (_swallowEscapeUp && !isEditing && event.action == KeyAction.KeyDown)
+            _swallowEscapeUp = false; // that key up was lost (e.g. another window got the focus)
+        if (event.keyCode == KeyCode.ESCAPE && !event.hasModifiers) {
+            if (isEditing) {
+                if (event.action == KeyAction.KeyDown) {
+                    cancelEdit();
+                    _swallowEscapeUp = true;
+                }
+                return true;
+            }
+            if (_swallowEscapeUp && event.action == KeyAction.KeyUp) {
+                _swallowEscapeUp = false;
+                return true;
+            }
+        }
+        if (isEditing)
+            return false; // other keys the editor passes on (e.g. Enter without a handler): not for the grid
+        if (event.action == KeyAction.KeyDown && event.keyCode == KeyCode.F2 && !event.hasModifiers
+                && cellEditEnd.assigned && _col >= _headerCols && _row >= _headerRows) {
+            if (editCell(_col - _headerCols, _row - _headerRows))
+                return true;
+        }
+        return super.onKeyEvent(event);
+    }
+
+    /// draws the grid, then the editor over its cell, clipped to its visible part (see `layoutCellEditor()`)
+    override void onDraw(DrawBuf buf) {
+        super.onDraw(buf);
+        if (!isEditing || visibility != Visibility.Visible)
+            return;
+        layoutCellEditor();
+        Rect clip = (cast(CellEditLine)_cellEditor).visibleRect;
+        if (clip.empty)
+            return;
+        auto _ = ClipRectSaver(buf, clip, alpha);
+        buf.fillRect(_cellEditorCell, _cellEditor.backgroundColor); // the cell around the editor
+        _cellEditor.onDraw(buf);
+        // a frame in the selection color shows the edited cell (the editor has no frame of its own to fit the row)
+        static if (!WIDGET_STYLE_CONSOLE)
+            buf.drawFrame(_cellEditorCell, style.customColor("grid_selection_color", 0x804040FF) & 0xFFFFFF,
+                Rect(1, 1, 1, 1));
     }
 
     /// cell popup menu
@@ -2171,6 +2405,11 @@ class StringGridWidgetBase : GridWidgetBase {
     }
     /// get cell text
     abstract UIString cellText(int col, int row);
+
+    /// the cell text is edited (#1372)
+    override protected dstring cellEditText(int col, int row) {
+        return cellText(col, row).value;
+    }
     /// set cell text
     abstract StringGridWidgetBase setCellText(int col, int row, UIString text);
     /// returns row header title
@@ -2290,6 +2529,129 @@ class StringGridWidget : StringGridWidgetBase {
 
 //import dlangui.widgets.metadata;
 //mixin(registerWidgets!(StringGridWidget)());
+
+// in-place editing (#1372): enabled by cellEditEnd, refused cells, Enter applies (or keeps the editor open), Escape
+// and focus loss cancel, F2 starts, a resize cancels, the editor is drawn over its cell
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    import dlangui.graphics.fonts : FontManager;
+    import dlangui.graphics.drawbuf : ColorDrawBuf;
+    import dlangui.widgets.tree : TreeTestFonts;
+    if (FontManager.instance !is null)
+        return; // the editor needs a font manager: the test's own (it would leak a set one)
+    FontManager.instance = new TreeTestFonts.TestFontManager;
+    scope(exit) FontManager.instance = null;
+    auto _ = useTestTheme();
+
+    auto grid = new StringGridWidget("grid");
+    scope(exit) destroy(grid);
+    grid.resize(3, 3);
+    grid.setCellText(1, 0, "one"d);
+    grid.setCellText(2, 1, "two"d);
+    immutable int hc = grid.headerCols, hr = grid.headerRows;
+    void key(Widget w, uint keyCode) {
+        w.onKeyEvent(new KeyEvent(KeyAction.KeyDown, keyCode, 0));
+        w.onKeyEvent(new KeyEvent(KeyAction.KeyUp, keyCode, 0));
+    }
+    // no cellEditEnd: no editing
+    assert(!grid.editCell(1, 0) && !grid.isEditing && grid.cellEditor is null);
+
+    string[] applied;
+    bool accept = true;
+    grid.cellEditEnd = delegate(GridWidgetBase source, int col, int row, dstring text) {
+        applied ~= text.to!string;
+        if (accept)
+            (cast(StringGridWidget)source).setCellText(col, row, text);
+        return accept;
+    };
+    grid.cellEditStart = delegate(GridWidgetBase source, int col, int row, EditLine editor) {
+        return col != 0; // the first column can't be edited
+    };
+    assert(!grid.editCell(0, 0) && !grid.isEditing);
+    assert(!grid.editCell(3, 0) && !grid.editCell(1, 3) && !grid.editCell(-1, 0)); // out of range
+    assert(grid.editCell(1, 0));
+    assert(grid.isEditing && grid.editCol == 1 && grid.editRow == 0 && grid.col == 1 && grid.row == 0);
+    assert(grid.cellEditor.text == "one"d && grid.cellEditor.visibility == Visibility.Visible);
+
+    // Enter: refused (kept open), then applied
+    grid.cellEditor.text = "1"d;
+    accept = false;
+    key(grid.cellEditor, KeyCode.RETURN);
+    assert(applied == ["1"] && grid.isEditing);
+    accept = true;
+    key(grid.cellEditor, KeyCode.RETURN);
+    assert(applied == ["1", "1"] && !grid.isEditing && grid.cellText(1, 0) == "1"d);
+    assert(grid.cellEditor.visibility == Visibility.Gone);
+
+    // Escape (passed on by the editor) cancels; its key up isn't passed on, the next one is
+    assert(grid.editCell(2, 1) && grid.cellEditor.text == "two"d);
+    grid.cellEditor.text = "2"d;
+    assert(grid.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.ESCAPE, 0)));
+    assert(!grid.isEditing && grid.cellText(2, 1) == "two"d && applied.length == 2);
+    assert(grid.onKeyEvent(new KeyEvent(KeyAction.KeyUp, KeyCode.ESCAPE, 0)));
+    assert(!grid.onKeyEvent(new KeyEvent(KeyAction.KeyUp, KeyCode.ESCAPE, 0)));
+
+    // the focus moves elsewhere: cancelled
+    assert(grid.editCell(2, 1));
+    grid.cellEditor.focusChange(grid.cellEditor, false);
+    assert(!grid.isEditing && applied.length == 2);
+
+    // F2 edits the current cell (2, 1)
+    assert(grid.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.F2, 0)) && grid.isEditing);
+    assert(grid.editCol == 2 && grid.editRow == 1);
+    assert(Point(2, 1) in grid.selection); // still drawn as selected (review of #1372)
+    // another cell while editing: the first is cancelled
+    assert(grid.editCell(1, 1) && grid.editCol == 1 && applied.length == 2);
+
+    // drawn over its cell
+    grid.measure(400, 300);
+    grid.layout(Rect(0, 0, 400, 300));
+    auto buf = new ColorDrawBuf(400, 300);
+    scope(exit) destroy(buf);
+    grid.onDraw(buf);
+    Rect rc = grid.cellRect(1 + hc, 1 + hr);
+    rc.moveBy(grid.clientRect.left, grid.clientRect.top);
+    // the cell's width, centered in its height (EditLine aligns itself at its own height)
+    Rect ed = grid.cellEditor.pos;
+    assert(ed.left == rc.left && ed.right == rc.right && ed.top >= rc.top && ed.bottom <= rc.bottom);
+    assert(ed.top - rc.top - (rc.bottom - ed.bottom) <= 1 && ed.top - rc.top - (rc.bottom - ed.bottom) >= -1);
+    // the rest of the cell has the editor's background: the cell's own text doesn't show around it (console: a
+    // cell is one character high)
+    static if (!WIDGET_STYLE_CONSOLE) {
+        uint bg = grid.cellEditor.backgroundColor;
+        assert(buf.scanLine(rc.top + 1)[rc.left + 2] == bg && buf.scanLine(rc.bottom - 2)[rc.left + 2] == bg);
+    }
+    // scrolled partly under the column headers: the hidden part isn't drawn and takes no clicks (console: rows are
+    // one character high, no partly hidden row)
+    static if (!WIDGET_STYLE_CONSOLE) {
+        grid.layout(Rect(0, 0, 400, 50));
+        grid.scrollTo(0, grid.rowHeight(hr) + grid.rowHeight(hr + 1) / 2);
+        grid.onDraw(buf);
+        Rect vis = (cast(GridWidgetBase.CellEditLine)grid.cellEditor).visibleRect;
+        ed = grid.cellEditor.pos;
+        assert(!vis.empty && ed.top < vis.top && vis.top < ed.bottom); // (else the checks below can't fail)
+        assert(!grid.cellEditor.isPointInside(ed.left + 2, ed.top));
+        assert(grid.cellEditor.isPointInside(ed.left + 2, vis.top));
+    }
+
+    // the rows change: cancelled
+    grid.resize(3, 4);
+    assert(!grid.isEditing && applied.length == 2);
+
+    // a handler that starts editing the next cell: that edit stays open (review of #1372)
+    grid.cellEditEnd = delegate(GridWidgetBase source, int col, int row, dstring text) {
+        grid.setCellText(col, row, text);
+        if (row + 1 < grid.rows)
+            grid.editCell(col, row + 1);
+        return true;
+    };
+    assert(grid.editCell(1, 0));
+    grid.cellEditor.text = "a"d;
+    key(grid.cellEditor, KeyCode.RETURN);
+    assert(grid.cellText(1, 0) == "a"d && grid.isEditing && grid.editCol == 1 && grid.editRow == 1);
+    grid.cancelEdit();
+    assert(!grid.isEditing);
+}
 
 // fullColumnOnLeft and fullRowOnTop are separate settings (#986)
 unittest {

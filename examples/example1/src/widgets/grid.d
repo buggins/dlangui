@@ -24,6 +24,11 @@ class GridExample : VerticalLayout
         //grid.rowSelect = true; // testing full row selection
         grid.multiSelect = true;
         grid.selectCell(4, 6, false);
+        // cells are edited in place: F2, Enter applies, Escape cancels (#1372)
+        grid.cellEditEnd = delegate(GridWidgetBase source, int col, int row, dstring text) {
+            grid.setCellText(col, row, text);
+            return true;
+        };
         // create sample grid content
         for (int y = 0; y < grid.rows; y++) {
             for (int x = 0; x < grid.cols; x++) {
