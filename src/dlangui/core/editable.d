@@ -257,6 +257,15 @@ enum EditStateMark : ubyte {
     saved,
 }
 
+/// a line icon an edit, undo or redo removed with its line, for the undo or redo that puts it back (#1388)
+private struct RemovedLineIcon {
+    LineIcon icon;
+    /// its line before the change
+    int line;
+    /// `LineIcons.clearCount()` of its type then: it isn't put back after the application cleared the type
+    uint clearCount;
+}
+
 /// edit operation details for EditableContent
 class EditOperation {
     protected EditAction _action;
@@ -285,6 +294,12 @@ class EditOperation {
     protected dstring[] _oldContent;
     @property ref dstring[] oldContent() { return _oldContent; }
     @property void oldContent(dstring[] content) { _oldContent = content; }
+
+    /// line icons (breakpoints, bookmarks) the operation (an edit or a redo) removed with their lines: undoing it
+    /// adds them back (#1388)
+    private RemovedLineIcon[] _removedLineIcons;
+    /// line icons undoing the operation removed (on lines it had inserted): redoing it adds them back (#1388)
+    private RemovedLineIcon[] _removedByUndoLineIcons;
 
     this(EditAction action) {
         _action = action;
@@ -453,6 +468,8 @@ interface EditableContentListener {
 }
 
 interface EditableContentMarksChangeListener {
+    /// an edit moved or removed line icons; `movedMarks` also has the icons an undo or redo brought back with their
+    /// lines (#1388)
     void onMarksChange(EditableContent content, LineIcon[] movedMarks, LineIcon[] removedMarks);
 }
 
@@ -1081,6 +1098,8 @@ class EditableContent {
     private void newRevision() @safe nothrow @nogc { _revision = ++_lastRevision; }
 
     void handleContentChange(EditOperation op, ref TextRange rangeBefore, ref TextRange rangeAfter, Object source) {
+        immutable undoRedo = _undoRedo; // this change only: not an edit a listener makes
+        _undoRedo = UndoRedo.none;
         if (op.action != EditAction.SaveContent)
             newRevision();
         // update highlight if necessary: all lines of a new content (load(), the text setter; #1340: only the first
@@ -1091,13 +1110,46 @@ class EditableContent {
             updateTokenProps(rangeAfter.start.line, rangeAfter.end.line + 1);
         LineIcon[] moved;
         LineIcon[] removed;
-        if (_lineIcons.updateLinePositions(rangeBefore, rangeAfter, moved, removed)) {
-            if (marksChanged.assigned)
-                marksChanged(this, moved, removed);
+        bool iconsChanged = _lineIcons.updateLinePositions(rangeBefore, rangeAfter, moved, removed);
+        // the icons removed with their lines come back with the undo or redo of the change (#1388); merged edits are
+        // within a line and remove none
+        if (undoRedo == UndoRedo.undo) {
+            restoreLineIcons(op._removedLineIcons, moved, iconsChanged);
+            op._removedByUndoLineIcons = removedLineIcons(removed);
+        } else {
+            if (undoRedo == UndoRedo.redo)
+                restoreLineIcons(op._removedByUndoLineIcons, moved, iconsChanged);
+            op._removedLineIcons = removedLineIcons(removed);
         }
+        if (iconsChanged && marksChanged.assigned)
+            marksChanged(this, moved, removed);
         // call listeners
         if (contentChanged.assigned)
             contentChanged(this, op, rangeBefore, rangeAfter, source);
+    }
+
+    /// `removed` (just removed with their lines, their lines still those before the change) to keep for an undo or
+    /// redo (#1388)
+    private RemovedLineIcon[] removedLineIcons(LineIcon[] removed) {
+        RemovedLineIcon[] res;
+        foreach (icon; removed)
+            res ~= RemovedLineIcon(icon, icon.line, _lineIcons.clearCount(icon.type));
+        return res;
+    }
+
+    /// puts back line icons a change removed with their lines, at their lines then (#1388): not if the application
+    /// cleared their type since, or has them or an icon for the same object in the list (icons set since are on lines
+    /// that move with the text, so they can't be on these lines)
+    private void restoreLineIcons(RemovedLineIcon[] icons, ref LineIcon[] moved, ref bool changed) {
+        foreach (r; icons) {
+            if (_lineIcons.clearCount(r.icon.type) != r.clearCount || _lineIcons.contains(r.icon)
+                    || (r.icon.objectParam && _lineIcons.containsObject(r.icon.objectParam)))
+                continue;
+            r.icon.line = r.line;
+            _lineIcons.add(r.icon);
+            moved ~= r.icon;
+            changed = true;
+        }
     }
 
     /// return edit marks for specified range
@@ -1478,6 +1530,10 @@ class EditableContent {
 
     /// the operation `undo()` or `redo()` is notifying the listeners of (the one undone or redone), else null
     private EditOperation _undoRedoOp;
+    private enum UndoRedo { none, undo, redo }
+    /// set by `undo()` and `redo()` for their `handleContentChange()`: the line icons removed by the other one come
+    /// back (#1388)
+    private UndoRedo _undoRedo;
 
     /// Lets the syntax support indent after an edit operation (Enter, a closing brace), if it supports smart indents.
     /// Not for undo and redo: they pass the operation undone or redone, whose ranges don't match the text then
@@ -1504,6 +1560,8 @@ class EditableContent {
         auto outerUndoRedoOp = _undoRedoOp; // a listener may undo or redo
         _undoRedoOp = op;
         scope(exit) _undoRedoOp = outerUndoRedoOp;
+        _undoRedo = UndoRedo.undo; // handleContentChange takes it
+        scope(exit) _undoRedo = UndoRedo.none;
         handleContentChange(op, rangeBefore, rangeAfter, source ? source : this);
         return true;
     }
@@ -1523,6 +1581,8 @@ class EditableContent {
         auto outerUndoRedoOp = _undoRedoOp; // a listener may undo or redo
         _undoRedoOp = op;
         scope(exit) _undoRedoOp = outerUndoRedoOp;
+        _undoRedo = UndoRedo.redo; // handleContentChange takes it
+        scope(exit) _undoRedo = UndoRedo.none;
         handleContentChange(op, rangeBefore, rangeAfter, source ? source : this);
         return true;
     }
@@ -2269,8 +2329,16 @@ struct LineIcons {
         return null;
     }
 
+    /// how many times `removeByType()` cleared the icons of `type`: icons an edit removed with their lines come back
+    /// with its undo only while this is unchanged (#1388)
+    uint clearCount(LineIconType type) const {
+        return _clearCounts[type];
+    }
+    private uint[LineIconType.max + 1] _clearCounts;
+
     /// remove all icon marks of specified type, return true if any of items removed
     bool removeByType(LineIconType type) {
+        _clearCounts[type]++; // (#1388)
         bool res = false;
         for (int i = _len - 1; i >= 0; i--) {
             if (_items[i].type == type) {
@@ -2289,7 +2357,21 @@ struct LineIcons {
         }
         return res;
     }
-    /// get array of icons of specified type
+    /// true if `icon` (this object) is in the list (#1388)
+    bool contains(LineIcon icon) {
+        foreach (i; 0 .. _len)
+            if (_items[i] is icon)
+                return true;
+        return false;
+    }
+    /// true if an icon for `obj` (its `objectParam`) is in the list (#1388)
+    bool containsObject(Object obj) {
+        foreach (i; 0 .. _len)
+            if (_items[i].objectParam is obj)
+                return true;
+        return false;
+    }
+    /// the first icon of `type` on `line`, null if none
     LineIcon findByLineAndType(int line, LineIconType type) {
         for (int i = 0; i < _len; i++) {
             if (_items[i].type == type && _items[i].line == line)
@@ -3335,4 +3417,148 @@ unittest {
     auto op = new EditOperation(EditAction.Replace, TextRange(TextPosition(2, 0), TextPosition(2, 1)), ["zz"d]);
     assert(content.performOperation(op, null));
     assert(syntax.calls == [[2, 3]] && allHighlighted());
+}
+
+/// undo brings back the line icons the undone edit removed with their lines (reported as moved), redo removes them
+/// again; icons set in between move with their lines; an icon an application added again is not added twice (#1388)
+unittest {
+    static class MarksListener : EditableContentMarksChangeListener {
+        LineIcon[] moved, removed;
+        void onMarksChange(EditableContent content, LineIcon[] movedMarks, LineIcon[] removedMarks) {
+            moved = movedMarks;
+            removed = removedMarks;
+        }
+    }
+    auto content = new EditableContent(true);
+    scope(exit) destroy(content);
+    content.text = "a\nb\nc\nd\ne"d;
+    auto listener = new MarksListener();
+    content.marksChanged = listener;
+    auto bpObject = new Object();
+    content.lineIcons.toggleBookmark(1);
+    content.lineIcons.add(new LineIcon(LineIconType.breakpoint, 2, bpObject));
+    content.lineIcons.toggleBookmark(4);
+    LineIcon bookmark = content.lineIcons.findByLineAndType(1, LineIconType.bookmark);
+    LineIcon breakpoint = content.lineIcons.findByLineAndType(2, LineIconType.breakpoint);
+    // lines 1 and 2 deleted
+    content.performOperation(new EditOperation(EditAction.Replace, TextRange(TextPosition(1, 0), TextPosition(3, 0)),
+            [""d]), null);
+    assert(listener.removed.length == 2 && content.lineIcons.length == 1);
+    assert(content.lineIcons.findByLineAndType(2, LineIconType.bookmark)); // the last one moved up
+    assert(content.undo(null));
+    assert(content.lineIcons.length == 3 && listener.removed.length == 0 && listener.moved.length == 3);
+    assert(content.lineIcons.findByLineAndType(1, LineIconType.bookmark) is bookmark);
+    assert(content.lineIcons.findByLineAndType(2, LineIconType.breakpoint) is breakpoint && breakpoint.objectParam is bpObject);
+    assert(content.lineIcons.findByLineAndType(4, LineIconType.bookmark));
+    assert(content.lineIcons[0] is bookmark && content.lineIcons[1] is breakpoint); // sorted
+    // redo removes them again, undo brings them back again
+    assert(content.redo(null));
+    assert(listener.removed.length == 2 && content.lineIcons.length == 1);
+    assert(content.undo(null));
+    assert(content.lineIcons.length == 3 && content.lineIcons.findByLineAndType(2, LineIconType.breakpoint) is breakpoint);
+    // a bookmark set in between moves with its line ("d"); the breakpoint added again by the application: once
+    assert(content.redo(null));
+    content.lineIcons.toggleBookmark(1);
+    content.lineIcons.add(breakpoint);
+    assert(content.undo(null));
+    assert(content.lineIcons.findByType(LineIconType.bookmark).length == 3 && content.lineIcons.length == 4);
+    assert(content.lineIcons.findByLineAndType(3, LineIconType.bookmark) && content.lineIcons.findByLineAndType(1, LineIconType.bookmark) is bookmark);
+    assert(content.lineIcons.findByType(LineIconType.breakpoint) == [breakpoint]);
+    // a delete within lines (from the middle of line 0 to the start of line 3) removes the icons of the lines
+    // between; an edit that removes none keeps nothing for undo
+    content.lineIcons.removeByType(LineIconType.bookmark);
+    content.lineIcons.removeByType(LineIconType.breakpoint);
+    content.lineIcons.toggleBookmark(1);
+    content.lineIcons.add(new LineIcon(LineIconType.breakpoint, 2, bpObject));
+    content.performOperation(new EditOperation(EditAction.Replace, TextRange(TextPosition(0, 1), TextPosition(3, 0)),
+            [""d]), null);
+    assert(content.lineIcons.length == 0);
+    content.performOperation(new EditOperation(EditAction.Replace, TextPosition(0, 0), "x"d), null);
+    assert(content.undo(null) && content.lineIcons.length == 0);
+    assert(content.undo(null) && content.lineIcons.length == 2);
+    assert(content.lineIcons.findByLineAndType(1, LineIconType.bookmark) && content.lineIcons.findByLineAndType(2, LineIconType.breakpoint));
+}
+
+/// an edit a listener makes while an undo is reported is an edit, not an undo (#1388)
+unittest {
+    static class Editor : EditableContentListener {
+        bool once;
+        void onContentChange(EditableContent content, EditOperation operation, ref TextRange rangeBefore,
+                ref TextRange rangeAfter, Object source) {
+            if (once)
+                return;
+            once = true;
+            // deletes line 0 while the undo that restored line 1 is reported
+            content.performOperation(new EditOperation(EditAction.Replace, TextRange(TextPosition(0, 0),
+                    TextPosition(1, 0)), [""d]), null);
+        }
+    }
+    auto content = new EditableContent(true);
+    scope(exit) destroy(content);
+    content.text = "a\nb\nc"d;
+    content.lineIcons.toggleBookmark(0);
+    content.lineIcons.toggleBookmark(1);
+    content.performOperation(new EditOperation(EditAction.Replace, TextRange(TextPosition(1, 0), TextPosition(2, 0)),
+            [""d]), null);
+    auto editor = new Editor();
+    content.contentChanged = editor;
+    assert(content.undo(null));
+    // line 1 and its bookmark came back, then line 0 and its bookmark were deleted by the listener's edit
+    assert(content.text == "b\nc"d && content.lineIcons.length == 1);
+    assert(content.lineIcons.findByLineAndType(0, LineIconType.bookmark));
+    // the listener's edit is undone like any edit: its bookmark comes back
+    assert(content.undo(null) && content.text == "a\nb\nc"d && content.lineIcons.length == 2);
+}
+
+/// undo and redo put line icons back at the lines they had when removed, not after the application cleared their type
+/// or has an icon for the same object; redo puts back the icons undo removed (on lines the edit had inserted) (#1388)
+unittest {
+    auto content = new EditableContent(true);
+    scope(exit) destroy(content);
+    content.text = "a\nb\nc\nd"d;
+    void deleteLines(int first, int end) {
+        content.performOperation(new EditOperation(EditAction.Replace, TextRange(TextPosition(first, 0),
+                TextPosition(end, 0)), [""d]), null);
+    }
+    // at the line it had, also if the object was changed in between
+    auto bpObject = new Object();
+    auto breakpoint = new LineIcon(LineIconType.breakpoint, 2, bpObject);
+    content.lineIcons.add(breakpoint);
+    deleteLines(2, 3);
+    breakpoint.line = 0;
+    assert(content.undo(null) && content.lineIcons.findByLineAndType(2, LineIconType.breakpoint) is breakpoint);
+    // not if an icon for the same object was set in between (the application made a new icon for it)
+    assert(content.redo(null) && content.lineIcons.length == 0);
+    auto again = new LineIcon(LineIconType.breakpoint, 0, bpObject);
+    content.lineIcons.add(again);
+    assert(content.undo(null) && content.lineIcons.findByType(LineIconType.breakpoint) == [again]);
+    // not if the application added it again (a bookmark: no object); it moved with its line
+    content.lineIcons.removeByType(LineIconType.breakpoint);
+    content.lineIcons.toggleBookmark(1);
+    LineIcon bookmark = content.lineIcons.findByLineAndType(1, LineIconType.bookmark);
+    deleteLines(1, 2);
+    content.lineIcons.add(bookmark);
+    assert(content.undo(null) && content.lineIcons.findByType(LineIconType.bookmark) == [bookmark] && bookmark.line == 2);
+    content.lineIcons.removeByType(LineIconType.bookmark);
+    // not after the application cleared the type (e.g. error marks of a new build); other types still come back
+    content.lineIcons.removeByType(LineIconType.breakpoint);
+    content.lineIcons.add(new LineIcon(LineIconType.error, 1));
+    content.lineIcons.toggleBookmark(2);
+    deleteLines(1, 3);
+    assert(content.lineIcons.length == 0);
+    content.lineIcons.removeByType(LineIconType.error);
+    content.lineIcons.add(new LineIcon(LineIconType.error, 0));
+    assert(content.undo(null) && content.lineIcons.length == 2);
+    assert(content.lineIcons.findByLineAndType(2, LineIconType.bookmark) && !content.lineIcons.findByLineAndType(1, LineIconType.error));
+    // pasted lines with a bookmark set on one: undo removes it, redo puts it back, undo removes it again
+    content.lineIcons.removeByType(LineIconType.bookmark);
+    content.lineIcons.removeByType(LineIconType.error);
+    content.performOperation(new EditOperation(EditAction.Replace, TextRange(TextPosition(1, 0), TextPosition(1, 0)),
+            ["x"d, "y"d, ""d]), null);
+    content.lineIcons.toggleBookmark(2);
+    LineIcon pasted = content.lineIcons.findByLineAndType(2, LineIconType.bookmark);
+    assert(content.undo(null) && content.lineIcons.length == 0);
+    assert(content.redo(null) && content.lineIcons.findByLineAndType(2, LineIconType.bookmark) is pasted);
+    assert(content.undo(null) && content.lineIcons.length == 0);
+    assert(content.redo(null) && content.lineIcons.length == 1);
 }
