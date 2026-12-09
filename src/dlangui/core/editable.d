@@ -2281,7 +2281,8 @@ struct LineIcons {
     private int findSortedIndex(int line, LineIconType type) {
         // TODO: use binary search
         for (int i = 0; i < _len; i++) {
-            if (_items[i].line > line || _items[i].type > type) {
+            // sorted by line, then type (#1389: was `line > line || type > type`)
+            if (_items[i].line > line || (_items[i].line == line && _items[i].type > type)) {
                 return i;
             }
         }
@@ -3561,4 +3562,24 @@ unittest {
     assert(content.redo(null) && content.lineIcons.findByLineAndType(2, LineIconType.bookmark) is pasted);
     assert(content.undo(null) && content.lineIcons.length == 0);
     assert(content.redo(null) && content.lineIcons.length == 1);
+}
+
+// LineIcons are sorted by line, then type, whatever the order they were added in (#1389)
+unittest {
+    LineIcons icons;
+    auto bm5 = new LineIcon(LineIconType.bookmark, 5);
+    auto bp1 = new LineIcon(LineIconType.breakpoint, 1);
+    auto bm3 = new LineIcon(LineIconType.bookmark, 3);
+    auto bm7 = new LineIcon(LineIconType.bookmark, 7);
+    auto err3 = new LineIcon(LineIconType.error, 3);
+    auto bp3 = new LineIcon(LineIconType.breakpoint, 3);
+    foreach (icon; [bm5, bp1, bm3, bm7, err3, bp3])
+        icons.add(icon);
+    LineIcon[] expected = [bp1, bm3, bp3, err3, bm5, bm7];
+    assert(icons.length == expected.length);
+    foreach (i, icon; expected)
+        assert(icons[cast(int)i] is icon);
+    // Go to next/previous bookmark picks by list order: the nearest one, not the first added
+    assert(icons.findNext(LineIconType.bookmark, 4, 1) is bm5);
+    assert(icons.findNext(LineIconType.bookmark, 6, -1) is bm5);
 }
