@@ -864,6 +864,10 @@ public:
         }
         return false;
     }
+    /// clears `State.WindowFocused` on this widget only: the window, for the widgets it set it on with the focus (#1381)
+    package(dlangui) void clearWindowFocusedFlag() {
+        setWindowFocusedFlag(false);
+    }
     @property Widget focusGroupFocused(bool flg) {
         Widget w = focusGroupWidget();
         w.setWindowFocusedFlag(flg);

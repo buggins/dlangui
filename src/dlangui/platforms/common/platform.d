@@ -1427,6 +1427,10 @@ class Window : CustomEventTarget {
 
     protected Widget _focusedWidget;
     protected auto _focusStateToApply = State.Focused;
+    /// the widgets `State.WindowFocused` was set on with the focused widget (`windowFocusedGroups()`), to clear it on
+    /// them when the focus moves, also after the focused widget was removed (#1381). Removed ones stay referenced until
+    /// then (the window doesn't know whether they were destroyed): a leaked widget is still reported at exit
+    private Widget[] _windowFocusedGroups;
     /// returns current focused widget
     @property Widget focusedWidget() {
         if (!isChild(_focusedWidget))
@@ -1445,11 +1449,14 @@ class Window : CustomEventTarget {
         _focusStateToApply = targetState;
         if (oldFocus is newFocus)
             return oldFocus;
-        if (oldFocus !is null) {
+        if (oldFocus !is null)
             oldFocus.resetState(targetState);
-            if (oldFocus)
-                oldFocus.focusGroupFocused(false);
-        }
+        // on the groups set with the old focus that are still in the window (#1381: a removed focused widget's groups
+        // kept the flag); exactly those, also if one was moved to other parents meanwhile
+        foreach (group; _windowFocusedGroups)
+            if (isChild(group))
+                group.clearWindowFocusedFlag();
+        _windowFocusedGroups = null;
         if (newFocus is null || isChild(newFocus)) {
             if (newFocus !is null) {
                 // when calling, setState(focused), window.focusedWidget is still previously focused widget
@@ -1457,8 +1464,10 @@ class Window : CustomEventTarget {
                 newFocus.setState(targetState);
             }
             _focusedWidget = newFocus;
-            if (_focusedWidget)
+            if (_focusedWidget) {
                 _focusedWidget.focusGroupFocused(true);
+                _windowFocusedGroups = windowFocusedGroups(_focusedWidget);
+            }
             // after focus change, ask for actions update automatically
             //requestActionsUpdate();
         }
@@ -2300,6 +2309,19 @@ class Window : CustomEventTarget {
     }
 
 
+}
+
+/// the widgets `Widget.focusGroupFocused(true)` sets `State.WindowFocused` on for `focus`: its focus group widget, then
+/// its parents that are focus groups and the top one (#1381)
+private Widget[] windowFocusedGroups(Widget focus) {
+    Widget w = focus.focusGroupWidget();
+    Widget[] res = [w];
+    while (w.parent) {
+        w = w.parent;
+        if (w.parent is null || w.focusGroup)
+            res ~= w;
+    }
+    return res;
 }
 
 /// saveWindowState() saves the normal rectangle of a maximized window, restoreWindowState() gives it back as the
@@ -3156,4 +3178,66 @@ static if (BACKEND_GUI) unittest {
     window.calls = null;
     window.dispatchThemeChanged();
     assert(window.calls.length == 0 && window.icon == "image");
+}
+
+/// moving the focus clears `State.WindowFocused` on the focus groups it was set on with the old focus, also when the
+/// old focused widget or its own group was removed from the window (#1381)
+unittest {
+    import dlangui.widgets.layouts : VerticalLayout;
+    import dlangui.widgets.styles : useTestTheme;
+    static class TestWindow : Window {
+        override void show() {}
+        override @property dstring windowCaption() const { return null; }
+        override @property void windowCaption(dstring caption) {}
+        override @property void windowIcon(DrawBufRef icon) {}
+        override void invalidate() {}
+        override void close() {}
+    }
+    auto _ = useTestTheme();
+    auto window = new TestWindow();
+    scope(exit) destroy(window);
+    // root: outer group (inner group: a, b), group c (c), group d (d)
+    auto root = new VerticalLayout("root");
+    auto outer = new VerticalLayout("outer");
+    auto inner = new VerticalLayout("inner");
+    auto groupC = new VerticalLayout("groupC");
+    auto groupD = new VerticalLayout("groupD");
+    foreach (g; [outer, inner, groupC, groupD])
+        g.focusGroup = true;
+    auto a = new Widget("a");
+    auto b = new Widget("b");
+    auto c = new Widget("c");
+    auto d = new Widget("d");
+    inner.addChild(a);
+    inner.addChild(b);
+    outer.addChild(inner);
+    root.addChild(outer);
+    groupC.addChild(c);
+    root.addChild(groupC);
+    groupD.addChild(d);
+    root.addChild(groupD);
+    window.mainWidget = root;
+    bool flag(Widget w) { return (w.state & State.WindowFocused) != 0; }
+    window.setFocus(a);
+    assert(flag(inner) && flag(outer) && flag(root) && !flag(groupC));
+    window.setFocus(c);
+    assert(!flag(inner) && !flag(outer) && flag(groupC) && flag(root));
+    // the focused widget removed: its group loses the flag when the focus moves
+    window.setFocus(b);
+    destroy(inner.removeChild(b));
+    window.setFocus(c);
+    assert(!flag(inner) && !flag(outer) && flag(groupC) && flag(root));
+    // its group moved elsewhere in the window: the widgets the flag was set on lose it, the new parents don't get it
+    window.setFocus(a);
+    outer.removeChild(inner);
+    groupC.addChild(inner);
+    window.setFocus(d);
+    assert(!flag(outer) && !flag(inner) && !flag(groupC) && flag(groupD) && flag(root));
+    // its group removed: the groups above it lose the flag
+    window.setFocus(a);
+    assert(flag(inner) && flag(groupC));
+    groupC.removeChild(inner);
+    scope(exit) destroy(inner);
+    window.setFocus(d);
+    assert(!flag(groupC) && flag(groupD) && flag(root));
 }
