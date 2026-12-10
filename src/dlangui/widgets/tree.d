@@ -1105,12 +1105,19 @@ class TreeItemWidget : HorizontalLayout {
     }
 
     protected string _shownIconRes;
+    // the icon and marks of the overlay icon shown, to build it again only when they change (#1348: a new overlay at
+    // each bind, i.e. for every row a measure pass of TreeItemsAdapter goes through); forgotten at a theme change, so
+    // the overlay is built again with the theme's drawables
+    private bool _overlayShown;
+    private string _overlayIconRes;
+    private TreeItemMark[] _overlayMarks;
 
     /// the icon with mark overlays is built from the theme's drawables: build it again for the new theme;
     /// a language change comes here too: the text of a resource id may have changed; in GUI builds the indentation
     /// follows the font
     override void onThemeChanged() {
         super.onThemeChanged();
+        _overlayShown = false; // the theme's drawables may be other ones
         bool sizeChanged = updateFromItem();
         if (updateTab()) // the font size may have changed
             sizeChanged = true;
@@ -1126,16 +1133,32 @@ class TreeItemWidget : HorizontalLayout {
         TreeItemMark[] marks = visibleMarks();
         static if (BACKEND_GUI) {
             if (marks.length) {
+                if (_overlayShown && _overlayIconRes == _item.iconRes && sameOverlays(_overlayMarks, marks))
+                    return;
                 // icon ids may be mapped to other drawables by the theme, e.g. _dark variants (#846)
                 DrawableRef base = drawableCache.get(overrideCustomDrawableId(_item.iconRes));
                 OverlayDrawable d = new OverlayDrawable(base);
                 foreach (m; marks)
                     d.add(drawableCache.get(overrideCustomDrawableId(m.drawableId)), m.corner);
                 _icon.drawable = DrawableRef(d);
+                _overlayShown = true;
+                _overlayIconRes = _item.iconRes;
+                _overlayMarks = marks.dup; // a copy: an overridden visibleMarks() may reuse its array
                 return;
             }
         }
+        _overlayShown = false;
         _icon.drawable(_item.iconRes); // no-op if the same id is already shown
+    }
+
+    // true if the marks draw the same overlays (#1348)
+    private static bool sameOverlays(const(TreeItemMark)[] a, const(TreeItemMark)[] b) {
+        if (a.length != b.length)
+            return false;
+        foreach (i; 0 .. a.length)
+            if (a[i].drawableId != b[i].drawableId || a[i].corner != b[i].corner)
+                return false;
+        return true;
     }
 
     /// update text, icon and marks from the item; returns true if the size may have changed
@@ -1149,6 +1172,7 @@ class TreeItemWidget : HorizontalLayout {
             _body.removeChild(_icon);
             destroy(_icon);
             _icon = null;
+            _overlayShown = false; // a new icon widget shows nothing yet
             sizeChanged = true;
         }
         if (_icon && _shownIconRes != _item.iconRes)
@@ -3287,4 +3311,71 @@ unittest {
     t1.newChild("t11", "T11"d);
     t.collapseAll();
     assert(t.expanded && !t1.expanded);
+}
+
+/// a row widget builds its overlay icon again only when the icon or the drawn marks change, or after a theme change
+/// (#1348: a new overlay at each bind)
+unittest {
+    static if (BACKEND_GUI) {
+        import dlangui.graphics.fonts : FontManager;
+        import dlangui.graphics.resources : DrawableCache, _drawableCache;
+        import dlangui.widgets.styles : useTestTheme;
+        if (FontManager.instance !is null)
+            return; // it would leak
+        FontManager.instance = new TreeTestFonts.TestFontManager;
+        scope(exit) FontManager.instance = null;
+        auto _ = useTestTheme();
+        DrawableCache savedCache = _drawableCache;
+        _drawableCache = new DrawableCache(); // no resources: the ids below give empty drawables
+        scope(exit) {
+            destroy(_drawableCache);
+            _drawableCache = savedCache;
+        }
+        auto items = new TreeItems;
+        scope(exit) destroy(items);
+        items.markDefs = [TreeItemMark(1, "test-mark-a", OverlayCorner.BottomRight),
+            TreeItemMark(2, "test-mark-b", OverlayCorner.TopRight), TreeItemMark(4, "test-mark-a", OverlayCorner.TopLeft)];
+        TreeItem x = items.newChild("x", "X"d, "test-icon");
+        TreeItem y = items.newChild("y", "Y"d, "test-icon");
+        TreeItem z = items.newChild("z", "Z"d, "test-icon");
+        TreeItem other = items.newChild("other", "Other"d, "test-other-icon");
+        TreeItem plain = items.newChild("plain", "Plain"d, "test-icon");
+        TreeItem noIcon = items.newChild("noIcon", "No icon"d);
+        TreeItem corner = items.newChild("corner", "Corner"d, "test-icon");
+        corner.marks = 4; // the drawable of mark 1 in another corner
+        x.marks = 1;
+        y.marks = 1;
+        z.marks = 2;
+        other.marks = 1;
+        auto w = new TreeItemWidget(x);
+        scope(exit) destroy(w);
+        Drawable shown() { return w._icon.drawable.get; }
+        Drawable d = shown();
+        assert(cast(OverlayDrawable)d);
+        w.bind(y); // the same icon and marks: the same overlay
+        assert(shown() is d);
+        w.bind(other); // another icon, the same marks
+        assert(shown() !is d && cast(OverlayDrawable)shown());
+        d = shown();
+        w.bind(z); // other marks
+        assert(shown() !is d && cast(OverlayDrawable)shown());
+        w.bind(x);
+        d = shown();
+        w.bind(corner); // the same mark drawable in another corner
+        assert(shown() !is d && cast(OverlayDrawable)shown());
+        d = shown();
+        w.onThemeChanged(); // built again with the theme's drawables
+        assert(shown() !is d && cast(OverlayDrawable)shown());
+        // no marks between two rows with the same overlay: the plain icon, then the overlay again
+        w.bind(x);
+        w.bind(plain);
+        assert(w._icon.drawableId == "test-icon" && !cast(OverlayDrawable)shown());
+        w.bind(x);
+        assert(cast(OverlayDrawable)shown() && w._icon.drawableId is null);
+        // no icon in between: the icon widget is created again, with the overlay
+        w.bind(noIcon);
+        assert(w._icon is null);
+        w.bind(x);
+        assert(cast(OverlayDrawable)shown());
+    }
 }
