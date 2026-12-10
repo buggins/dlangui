@@ -663,6 +663,13 @@ class EditWidgetBase : ScrollWidgetBase, EditableContentListener, MenuItemAction
                 rc.left += delta / 2;
                 rc.right -= (delta + 1) / 2;
             }
+            static if (BACKEND_GUI) {
+                // the theme's breakpoint image (a stop sign), rendered at the square's size (#1406)
+                if (DrawBuf img = breakpointIconImage(rc.width)) {
+                    buf.drawImage(rc.left, rc.top, img);
+                    return;
+                }
+            }
             int dh = rc.height / 5;
             rc.top += dh;
             rc.bottom -= dh;
@@ -670,6 +677,35 @@ class EditWidgetBase : ScrollWidgetBase, EditableContentListener, MenuItemAction
             rc.left += dw;
             rc.right -= dw;
             buf.fillRect(rc, _colorIconBreakpoint);
+        }
+    }
+
+    static if (BACKEND_GUI) {
+        // the image of the breakpoint mark: theme drawable `editor_left_pane_line_icon_breakpoint` (an SVG is rendered at
+        // the size, so it stays sharp), kept for the resource id and size it was made for, also when there is none
+        // (#1406); dropped at a theme change. Only image files (SVG, PNG, ...) are used: an id of a state XML, a
+        // nine-patch, a color or `@null` gives the square in `editor_left_pane_line_icon_color_breakpoint`
+        private DrawBufRef _breakpointIconImage;
+        private string _breakpointIconId;
+        private int _breakpointIconSize;
+        private bool _breakpointIconLoaded;
+
+        /// breakpoint mark image of size x size pixels, or null if the theme has none (then the square in the color
+        /// `editor_left_pane_line_icon_color_breakpoint` is drawn, as in console builds)
+        protected DrawBuf breakpointIconImage(int size) {
+            import dlangui.graphics.resources : windowIconImage;
+            if (size <= 0)
+                return null;
+            string id = style.customDrawableId("editor_left_pane_line_icon_breakpoint");
+            if (!_breakpointIconLoaded || _breakpointIconId != id || _breakpointIconSize != size) {
+                _breakpointIconImage.clear();
+                if (id.length)
+                    _breakpointIconImage = windowIconImage(id, size);
+                _breakpointIconId = id;
+                _breakpointIconSize = size;
+                _breakpointIconLoaded = true;
+            }
+            return _breakpointIconImage.isNull ? null : _breakpointIconImage.get;
         }
     }
 
@@ -1141,6 +1177,8 @@ class EditWidgetBase : ScrollWidgetBase, EditableContentListener, MenuItemAction
     /// free resources
     ~this() {
         if (inGCFinalizer()) return; // finalized by the GC: a leak, touch nothing (#975)
+        static if (BACKEND_GUI)
+            _breakpointIconImage.clear();
         if (_ownContent) {
             destroy(_content);
             _content = null;
@@ -1379,6 +1417,9 @@ class EditWidgetBase : ScrollWidgetBase, EditableContentListener, MenuItemAction
 
     /// handle theme change: e.g. reload some themed resources
     override void onThemeChanged() {
+        static if (BACKEND_GUI) {
+            _breakpointIconLoaded = false; // render again: the theme's image may differ with the same id (svgCurrentColor)
+        }
         super.onThemeChanged();
         _caretColor = style.customColor("edit_caret");
         _caretColorReplace = style.customColor("edit_caret_replace");
@@ -6431,4 +6472,100 @@ unittest {
     auto enter = new EditOperation(EditAction.Replace, TextRange(TextPosition(0, 0), TextPosition(0, 0)), [""d, ""d]);
     assert(editor.content.performOperation(enter, editor));
     assert(syntax.calls == 1 && notified == 1 && editor.content.length == 2);
+}
+
+static if (BACKEND_GUI) {
+    unittest {
+        // the breakpoint mark: the theme's image (the standard stop sign SVG) at the size of the icon square, else
+        // the square in the theme color (#1406)
+        import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+        import std.path : buildPath, dirSeparator;
+        import std.process : thisProcessID;
+        import dlangui.graphics.fonts : FontManager;
+        import dlangui.graphics.resources : DrawableCache, _drawableCache;
+        import dlangui.widgets.styles : useTestTheme;
+        import dlangui.widgets.tree : TreeTestFonts;
+        if (FontManager.instance !is null)
+            return; // a test font manager would leak the set one
+        FontManager.instance = new TreeTestFonts.TestFontManager;
+        scope(exit) FontManager.instance = null;
+        auto _ = useTestTheme();
+        string dir = buildPath(tempDir, "dlangui-breakpoint-test-" ~ to!string(thisProcessID));
+        mkdirRecurse(dir);
+        scope(exit) rmdirRecurse(dir);
+        write(buildPath(dir, "editor-breakpoint.16x16.svg"), import("res/editor-breakpoint.16x16.svg"));
+        DrawableCache savedCache = _drawableCache;
+        _drawableCache = new DrawableCache();
+        scope(exit) {
+            destroy(_drawableCache);
+            _drawableCache = savedCache;
+        }
+        _drawableCache.setResourcePaths(dir ~ dirSeparator);
+
+        static class TestEdit : EditBox {
+            this() { super("bp"); }
+            void mapBreakpointIcon(string resourceId) {
+                ownStyle.setCustomDrawable("editor_left_pane_line_icon_breakpoint", resourceId);
+            }
+        }
+        auto ed = new TestEdit;
+        scope(exit) destroy(ed);
+        auto icon = new LineIcon(LineIconType.breakpoint, 0);
+        enum uint BG = 0x808080;
+        ColorDrawBuf[] bufs;
+        scope(exit) foreach (b; bufs) destroy(b);
+        // draws the mark into a w x h rect on a gray background; returns the RGB at (x, y)
+        uint delegate(int x, int y) draw(int w, int h) {
+            auto buf = new ColorDrawBuf(w, h);
+            bufs ~= buf;
+            buf.fill(BG);
+            ed.drawLeftPaneIcon(buf, Rect(0, 0, w, h), icon);
+            return (int x, int y) {
+                uint c = buf.scanLine(y)[x] & 0xFFFFFF;
+                return c;
+            };
+        }
+        static bool reddish(uint c) {
+            return ((c >> 16) & 0xFF) > 0xC0 && ((c >> 8) & 0xFF) < 0x60 && (c & 0xFF) < 0x60;
+        }
+        static bool whitish(uint c) {
+            return ((c >> 16) & 0xFF) > 0xF0 && ((c >> 8) & 0xFF) > 0xF0 && (c & 0xFF) > 0xF0;
+        }
+        ed.mapBreakpointIcon("editor-breakpoint");
+        // 16 x 20: a 16 px square from y = 2, the octagon 2 px inside it; red inside, the light rim at the top, the
+        // background around
+        auto px = draw(16, 20);
+        assert(reddish(px(8, 10)));
+        assert(whitish(px(8, 4)) && px(8, 3) == BG);
+        assert(px(0, 10) == BG && px(1, 10) == BG && px(15, 10) == BG && px(2, 4) == BG && px(8, 17) == BG);
+        // twice the size (200%): rendered at 32 px, not the 16 px image
+        px = draw(32, 40);
+        assert(reddish(px(16, 20)));
+        assert(whitish(px(16, 9)) && px(16, 7) == BG && px(2, 20) == BG);
+        // a bookmark on the same line stays visible at the sides (drawn first, as drawLeftPaneIcons does)
+        {
+            auto buf = new ColorDrawBuf(16, 20);
+            bufs ~= buf;
+            buf.fill(BG);
+            ed.content.lineIcons.add(new LineIcon(LineIconType.bookmark, 0));
+            ed.content.lineIcons.add(new LineIcon(LineIconType.breakpoint, 0));
+            ed.drawLeftPaneIcons(buf, Rect(0, 0, 16, 20), 0);
+            uint bookmark = ed._colorIconBookmark & 0xFFFFFF;
+            assert((buf.scanLine(10)[0] & 0xFFFFFF) == bookmark && (buf.scanLine(10)[15] & 0xFFFFFF) == bookmark);
+            assert(reddish(buf.scanLine(10)[8] & 0xFFFFFF));
+        }
+        // a theme change renders the image again (here: the file changed meanwhile)
+        write(buildPath(dir, "editor-breakpoint.16x16.svg"), `<svg width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><rect width="16" height="16" fill="#0000FF"/></svg>`);
+        assert(reddish(draw(16, 20)(8, 10))); // kept
+        ed.onThemeChanged();
+        assert(draw(16, 20)(8, 10) == 0x0000FF);
+        // no image for the theme's id (same size as before): the square in the theme color, inset by a fifth
+        ed.mapBreakpointIcon("missing-breakpoint-icon");
+        px = draw(16, 20);
+        assert(px(8, 10) == (ed._colorIconBreakpoint & 0xFFFFFF) && px(8, 4) == BG && px(2, 10) == BG);
+        // `@null`, as a theme sets to get the square back
+        ed.mapBreakpointIcon("@null");
+        px = draw(32, 40);
+        assert(px(16, 20) == (ed._colorIconBreakpoint & 0xFFFFFF) && px(16, 6) == BG && px(2, 20) == BG);
+    }
 }
