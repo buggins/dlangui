@@ -2401,14 +2401,15 @@ struct LineIcons {
     }
     /// update mark position lines after text change, returns true if any of marks were moved or removed. Both ranges
     /// start at the same position, as in the changes of `EditableContent`; text is left on the end line of
-    /// `rangeBefore` after it
+    /// `rangeBefore` after it (its icons go with it, also those of a start line the range starts at column 0 of, #1394)
     bool updateLinePositions(TextRange rangeBefore, TextRange rangeAfter, ref LineIcon[] moved, ref LineIcon[] removed) {
         LineIcon[] joined;
         return updateLinePositions(rangeBefore, rangeAfter, true, moved, removed, joined);
     }
 
     /// ditto; `endTextLeft`: the end line of `rangeBefore` has text after it, which joins the last new line (#1390).
-    /// `joined` gets the icons that went with that text (they are in `moved` too)
+    /// `joined` gets the icons that went with that text (they are in `moved` too): of the end line, also when it is
+    /// the start line and the range starts at column 0 (#1394)
     bool updateLinePositions(TextRange rangeBefore, TextRange rangeAfter, bool endTextLeft, ref LineIcon[] moved,
             ref LineIcon[] removed, ref LineIcon[] joined) {
         moved = null;
@@ -2440,23 +2441,36 @@ struct LineIcons {
             }
             return res;
         }
-        // other changes: the start line keeps its icons (its text before the range stays on it); lines inside the range
-        // keep theirs while new lines remain, as above (#1392: they moved by the line count change, even before the
-        // range); the end line's text after the range joins the last new line, and its icons go with it unless that
-        // line has an icon of the same type (#1390: they were removed); without such text they are removed; the
-        // following lines move
+        // other changes: icons go with the text of their line. The start line keeps its icons while its text before the
+        // range stays on it; without such text (the range starts at column 0; #1394: they always stayed) they go with
+        // the text after a range within the line, are removed when the end line's text takes the place of the start
+        // line, and stay on a line of the new text otherwise. Lines inside the range keep theirs while new lines remain,
+        // as above (#1392: they moved by the line count change, even before the range); the end line's text after the
+        // range joins the last new line, and its icons go with it unless that line has an icon of the same type (#1390:
+        // they were removed); without such text they are removed; the following lines move
         int startLine = rangeBefore.start.line;
         int endLine = rangeBefore.end.line;
         int newEndLine = rangeAfter.end.line;
         int deltaLines = newEndLine - endLine;
         if (!deltaLines)
             return false; // within a line, or lines replaced by as many
+        bool startTextLeft = rangeBefore.start.pos > 0;
         LineIcon[] endIcons;
         for (int i = _len - 1; i >= 0; i--) {
             LineIcon item = _items[i];
-            if (item.line <= startLine)
+            if (item.line < startLine || (item.line == startLine && (startTextLeft || !endTextLeft)))
                 continue;
-            if (item.line > endLine) {
+            if (item.line == startLine) {
+                if (startLine == endLine) {
+                    endIcons ~= item; // with the text after the range (#1394)
+                    remove(i);
+                } else if (newEndLine == startLine) {
+                    removed ~= item; // the end line's text takes its place (#1394)
+                    remove(i);
+                } else {
+                    continue; // a line of the new text
+                }
+            } else if (item.line > endLine) {
                 item.line += deltaLines;
                 moved ~= item;
             } else if (item.line == endLine && endTextLeft) {
@@ -3739,4 +3753,69 @@ unittest {
     assert(content.lineIcons[3].line == 6 && content.lineIcons[3].type == LineIconType.error);
     assert(content.undo(null) && content.lineIcons.findByLineAndType(6, LineIconType.breakpoint));
     assert(content.lineIcons.findByLineAndType(4, LineIconType.bookmark) && content.lineIcons.findByLineAndType(7, LineIconType.error));
+}
+
+/// a change that starts at column 0 leaves no text of the start line before it: the start line's icons go with the
+/// text after a range within the line (a paste at column 0), are removed when the end line's text takes the start
+/// line's place, and stay on a line of the new text; undo and redo move them back (#1394)
+unittest {
+    static class MarksListener : EditableContentMarksChangeListener {
+        LineIcon[] moved, removed;
+        void onMarksChange(EditableContent content, LineIcon[] movedMarks, LineIcon[] removedMarks) {
+            moved = movedMarks;
+            removed = removedMarks;
+        }
+    }
+    auto content = new EditableContent(true);
+    scope(exit) destroy(content);
+    auto listener = new MarksListener();
+    content.marksChanged = listener;
+    void replace(int startLine, int startPos, int endLine, int endPos, dstring[] text) {
+        content.performOperation(new EditOperation(EditAction.Replace,
+                TextRange(TextPosition(startLine, startPos), TextPosition(endLine, endPos)), text), null);
+    }
+    LineIcon bp1, bp3;
+    void setText(dstring text, bool both = true) { // with breakpoints on lines 1 and 3 (or only 1)
+        content.text = text; // keeps the icons
+        content.lineIcons.removeByType(LineIconType.breakpoint);
+        content.lineIcons.removeByType(LineIconType.bookmark);
+        bp1 = new LineIcon(LineIconType.breakpoint, 1);
+        bp3 = new LineIcon(LineIconType.breakpoint, 3);
+        content.lineIcons.add(bp1);
+        if (both)
+            content.lineIcons.add(bp3);
+    }
+    // delete from the start of line 1 into line 3: the rest of line 3 takes line 1's place, with its breakpoint
+    setText("l0\nl1\nl2\nl3x\nl4"d);
+    replace(1, 0, 3, 2, [""d]);
+    assert(content.text == "l0\nx\nl4"d);
+    assert(content.lineIcons.findByType(LineIconType.breakpoint) == [bp3] && bp3.line == 1 && listener.removed == [bp1]);
+    assert(content.undo(null) && content.text == "l0\nl1\nl2\nl3x\nl4"d);
+    assert(bp1.line == 1 && bp3.line == 3 && content.lineIcons[0] is bp1 && content.lineIcons[1] is bp3);
+    assert(content.redo(null) && content.lineIcons.findByType(LineIconType.breakpoint) == [bp3] && bp3.line == 1);
+    assert(content.undo(null) && bp1.line == 1 && bp3.line == 3 && content.lineIcons.length == 2);
+    // also without an icon on the end line: line 1's text is gone
+    setText("l0\nl1\nl2\nl3x\nl4"d, false);
+    replace(1, 0, 3, 2, [""d]);
+    assert(content.lineIcons.length == 0 && listener.removed == [bp1]);
+    assert(content.undo(null) && content.lineIcons.findByType(LineIconType.breakpoint) == [bp1] && bp1.line == 1);
+    // replaced by two lines: line 1 is a line of the new text and keeps its breakpoint; line 3's joins line 2
+    setText("l0\nl1\nl2\nl3x\nl4"d);
+    replace(1, 0, 3, 2, ["A"d, "B"d]);
+    assert(content.text == "l0\nA\nBx\nl4"d && bp1.line == 1 && bp3.line == 2 && content.lineIcons.length == 2);
+    assert(content.undo(null) && bp1.line == 1 && bp3.line == 3);
+    // a paste at column 0: the line's text moves after the pasted text, with its breakpoint; undo and redo
+    setText("l0\nl1\nl2"d, false);
+    replace(1, 0, 1, 0, ["X"d, "Y"d]);
+    assert(content.text == "l0\nX\nYl1\nl2"d && bp1.line == 2 && listener.moved == [bp1]);
+    assert(content.undo(null) && content.text == "l0\nl1\nl2"d && bp1.line == 1 && listener.moved == [bp1]);
+    assert(content.redo(null) && bp1.line == 2);
+    assert(content.undo(null) && bp1.line == 1 && content.lineIcons.length == 1);
+    // into an empty line: no text moves, the breakpoint stays; in the middle of a line: it stays with the text before
+    setText("l0\n\nl2"d, false);
+    replace(1, 0, 1, 0, ["X"d, "Y"d]);
+    assert(content.text == "l0\nX\nY\nl2"d && bp1.line == 1);
+    setText("l0\nl1\nl2"d, false);
+    replace(1, 1, 1, 1, ["X"d, "Y"d]);
+    assert(content.text == "l0\nlX\nY1\nl2"d && bp1.line == 1);
 }
