@@ -457,7 +457,8 @@ struct FileChange {
 
 /**
 Called on the UI thread with the changes found since the last call; `subscription` is the one the handler was given
-to. Not called after `subscription.cancel()` returns.
+to. Not called after `subscription.cancel()` returns. For a file, read its state again: the last change may already be
+out of date, e.g. when the file is back as the baseline after a change the handler was called for (#1387).
 */
 alias FileChangeHandler = void delegate(FileWatchSubscription subscription, const(FileChange)[] changes);
 
@@ -503,6 +504,7 @@ final class FileWatchSubscription {
     private bool _cancelled;
     private bool _wantChecksum;             // file: the baseline has a checksum, so the service computes them
     private bool _needsCheck = true;        // file: compare with the disk at the next scan (new, or update())
+    private bool _changeDelivered;          // file: the handler was last called for a state other than the baseline
 
     private this(FileWatchService service, CustomEventTarget target, string path, bool isDirectory,
             FileChangeHandler handler) {
@@ -540,6 +542,7 @@ final class FileWatchSubscription {
         _reported = newBaseline;
         _wantChecksum = newBaseline.hasChecksum;
         _needsCheck = true; // the next scan compares the new baseline with the disk
+        _changeDelivered = false;
     }
 
     /// stops the notifications: the handler is not called after this returns (idempotent)
@@ -580,11 +583,20 @@ final class FileWatchSubscription {
         _deliveryQueued = false;
         handler = _handler;
         baseline = _baseline;
+        bool changeDelivered = _changeDelivered;
         _mutex.unlock();
         if (!changes.length || !handler)
             return;
-        if (!_isDirectory && !stillChanged(baseline, changes[$ - 1].state))
-            return; // the app's own save, or changed and changed back
+        if (!_isDirectory) {
+            bool changed = stillChanged(baseline, changes[$ - 1].state);
+            // the app's own save, or changed and changed back; but a file back as the baseline after a change the
+            // handler was called for is news (#1387: an editor kept showing "deleted" for a file that came back)
+            if (!changed && !changeDelivered)
+                return;
+            _mutex.lock();
+            _changeDelivered = changed; // update() is a UI-thread call: it can't have come meanwhile
+            _mutex.unlock();
+        }
         handler(this, changes); // on the UI thread, outside the lock
     }
 
@@ -639,7 +651,8 @@ subscribed (`watchDirectory`), and its handler is called on the UI thread of its
 Changes for a path are held until it is quiet for `settleTime` (writers truncate, write in parts, or write a temporary
 file and rename it over). Before a file subscription's handler runs, the file state is read again on the UI thread:
 the notification is dropped when it equals the baseline (the app's own save after `update()`, or a file changed and
-changed back). The backend polls (a background thread by default, see `mode`); watches are shared per path.
+changed back), unless the handler was last called for a change: then the file being back is news (#1387). The backend
+polls (a background thread by default, see `mode`); watches are shared per path.
 
 All methods are UI-thread calls.
 */
@@ -731,7 +744,8 @@ final class FileWatchService {
     /**
     Watches a file: `handler` is called (on `target`'s UI thread) when the file no longer matches `baseline`
     (`FileState.compareTo`), e.g. modified, deleted, or created when the baseline is a missing file; also when it
-    differs already at subscribe time. With a checksum in the baseline, the service computes checksums for changed
+    differs already at subscribe time, and when it matches the baseline again after a change the handler was called for
+    (#1387). With a checksum in the baseline, the service computes checksums for changed
     sizes or times too, so a file touched or written with the same content isn't reported.
 
     The subscription is cancelled when its target window is destroyed. A null target is `defaultTarget` at subscribe
@@ -1769,4 +1783,76 @@ unittest {
     assert(c._listingReady);
     c.cancel();
     svc2.stop();
+}
+
+// a file back as the baseline after a delivered change is reported too: the subscriber acted on the change (an
+// editor showed "deleted") and must learn that it is over; changed and changed back before the handler runs is
+// still dropped when the handler last saw the baseline, also after update() (#1387)
+unittest {
+    import core.time : seconds;
+    import std.conv : to;
+    import std.datetime.systime : SysTime;
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir, write, remove, setTimes, timeLastModified;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    string dir = buildPath(tempDir, "dlangui-filewatch-back-" ~ to!string(thisProcessID));
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    string fn = buildPath(dir, "a.txt");
+    SysTime t0 = timeLastModified(dir) - 1000.seconds;
+    void put(string text, int secondsAfter) { // file times differ explicitly: writes within a tick share one
+        write(fn, text);
+        setTimes(fn, t0 + secondsAfter.seconds, t0 + secondsAfter.seconds);
+    }
+    put("one\n", 0);
+
+    auto svc = testService();
+    scope (exit) svc.stop();
+    auto target = new TestTarget();
+    FileChange[] got;
+    int calls;
+    void handler(FileWatchSubscription s, const(FileChange)[] changes) {
+        calls++;
+        got = changes.dup;
+    }
+    auto sub = svc.watchFile(FileState.read(fn, true), &handler, target);
+    void scan() {
+        svc.poll();
+        svc.poll();
+        target.run();
+    }
+    scan();
+    assert(calls == 0);
+    // modified, then back as it was: both reported
+    put("two\n", 10);
+    scan();
+    assert(calls == 1 && got[0].kind == FileChangeKind.modified);
+    put("one\n", 0);
+    scan();
+    assert(calls == 2);
+    // the handler saw the baseline last: changed and changed back before it runs is dropped
+    put("changed for a moment\n", 20);
+    svc.poll();
+    svc.poll();
+    put("one\n", 0);
+    target.run();
+    assert(calls == 2);
+    // deleted, then written again with the same content (another time, another file): both reported
+    remove(fn);
+    scan();
+    assert(calls == 3 && got[0].kind == FileChangeKind.deleted);
+    put("one\n", 30);
+    scan();
+    assert(calls == 4 && got[0].kind == FileChangeKind.created && got[0].state.exists);
+    // a change, then update() to it: changed and changed back to the new baseline is dropped
+    put("six\n", 50);
+    scan();
+    assert(calls == 5);
+    sub.update(FileState.read(fn, true));
+    put("seven\n", 60);
+    svc.poll();
+    svc.poll();
+    put("six\n", 50);
+    target.run();
+    assert(calls == 5);
 }
