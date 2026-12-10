@@ -43,6 +43,120 @@ import dlangui.platforms.common.platform;
 import bindbc.sdl;
 import loader = bindbc.loader.sharedlib;
 
+version (Posix) {
+    version (OSX) {
+    } else version (iOS) {
+    } else version (Android) {
+    } else {
+        version = SDLX11Desktop; // SDL may use its X11 video driver (checked at runtime)
+    }
+}
+
+version (SDLX11Desktop) {
+    /*
+        SDL's X11 event wakeup can end the process: SDL_PushEvent from another thread (dlangui's timer callbacks,
+        postEvent) sends an X ClientMessage to SDL's newest window, over a second X connection, to wake SDL_WaitEvent.
+        If the UI thread destroys that window at the same time (closing a dialog or message box), the X server
+        reports BadWindow for X_SendEvent, and Xlib's default error handler, which SDL's handler passes it on to,
+        exits. Seen with SDL 2.30, still in SDL 2.32 and SDL3. The message only wakes the event wait, so this error is
+        ignored; all others go to the handler installed before (SDL's). SDL's clipboard replies (SelectionNotify to
+        a requestor window that is gone) give the same error.
+    */
+    private struct XErrorEvent {
+        import core.stdc.config : c_ulong;
+        int type;
+        void* display;
+        c_ulong resourceid;
+        c_ulong serial;
+        ubyte error_code;
+        ubyte request_code;
+        ubyte minor_code;
+    }
+    private alias XErrorHandler = extern(C) int function(void* display, XErrorEvent* event) nothrow;
+    private alias XSetErrorHandlerFunc = extern(C) XErrorHandler function(XErrorHandler handler) nothrow;
+    private __gshared XErrorHandler _previousX11ErrorHandler; // SDL's handler, installed by its X11 video driver
+    private __gshared XSetErrorHandlerFunc _setX11ErrorHandler; // set while ours is installed
+    private shared int _ignoredSendEventErrors; // logged at exit: the handler runs on any thread, can't log
+
+    private extern(C) int ignoreSendEventBadWindow(void* display, XErrorEvent* event) nothrow {
+        import core.atomic : atomicOp;
+        enum BadWindow = 3, X_SendEvent = 25;
+        if (!event)
+            return 0;
+        if (event.error_code == BadWindow && event.request_code == X_SendEvent) {
+            atomicOp!"+="(_ignoredSendEventErrors, 1);
+            return 0; // a wakeup or reply to a window destroyed meanwhile
+        }
+        return _previousX11ErrorHandler ? _previousX11ErrorHandler(display, event) : 0;
+    }
+
+    /// installs ignoreSendEventBadWindow over SDL's X11 error handler: call after SDL_Init, if the video driver is
+    /// x11, and uninstallSendEventBadWindowHandler() before SDL_Quit
+    private void installSendEventBadWindowHandler() {
+        import core.sys.posix.dlfcn : dlopen, dlsym, RTLD_NOW, RTLD_LOCAL;
+        // libX11 is loaded by SDL already (dlopen gives the same instance); kept open while the handler is in use
+        void* lib = dlopen("libX11.so.6", RTLD_NOW | RTLD_LOCAL);
+        if (!lib)
+            lib = dlopen("libX11.so", RTLD_NOW | RTLD_LOCAL);
+        auto setErrorHandler = lib ? cast(XSetErrorHandlerFunc)dlsym(lib, "XSetErrorHandler") : null;
+        if (!setErrorHandler) {
+            Log.w("SDL X11: libX11 not found, X errors of SDL's wakeup messages to closed windows may end the app");
+            return;
+        }
+        XErrorHandler previous = setErrorHandler(&ignoreSendEventBadWindow);
+        if (previous !is &ignoreSendEventBadWindow)
+            _previousX11ErrorHandler = previous;
+        _setX11ErrorHandler = setErrorHandler;
+    }
+
+    /// puts back the X11 error handler from before installSendEventBadWindowHandler() (SDL's), so that SDL_Quit
+    /// restores its own original one whatever the SDL version does; logs how many errors were ignored
+    private void uninstallSendEventBadWindowHandler() {
+        import core.atomic : atomicLoad;
+        if (!_setX11ErrorHandler)
+            return;
+        XErrorHandler current = _setX11ErrorHandler(_previousX11ErrorHandler);
+        if (current !is &ignoreSendEventBadWindow)
+            _setX11ErrorHandler(current); // replaced by someone else meanwhile: keep theirs
+        _setX11ErrorHandler = null;
+        if (int n = atomicLoad(_ignoredSendEventErrors))
+            Log.i("SDL X11: ignored ", n, " BadWindow error(s) of X_SendEvent (messages to windows being destroyed)");
+    }
+
+    unittest {
+        // only BadWindow for X_SendEvent is ignored; other errors reach the previous handler
+        static __gshared int passedOn;
+        static extern(C) int previous(void* display, XErrorEvent* event) nothrow {
+            passedOn++;
+            return 0;
+        }
+        import core.atomic : atomicLoad, atomicStore;
+        XErrorHandler saved = _previousX11ErrorHandler;
+        int savedCount = atomicLoad(_ignoredSendEventErrors);
+        _previousX11ErrorHandler = &previous;
+        scope(exit) {
+            _previousX11ErrorHandler = saved;
+            atomicStore(_ignoredSendEventErrors, savedCount);
+        }
+        XErrorEvent e;
+        e.error_code = 3; // BadWindow
+        e.request_code = 25; // X_SendEvent
+        ignoreSendEventBadWindow(null, &e);
+        assert(passedOn == 0 && atomicLoad(_ignoredSendEventErrors) == savedCount + 1);
+        e.request_code = 2; // X_ChangeWindowAttributes
+        ignoreSendEventBadWindow(null, &e);
+        assert(passedOn == 1);
+        e.error_code = 8; // BadMatch
+        e.request_code = 25;
+        ignoreSendEventBadWindow(null, &e);
+        assert(passedOn == 2 && atomicLoad(_ignoredSendEventErrors) == savedCount + 1);
+        // no event, no previous handler: nothing called
+        assert(ignoreSendEventBadWindow(null, null) == 0 && passedOn == 2);
+        _previousX11ErrorHandler = null;
+        assert(ignoreSendEventBadWindow(null, &e) == 0 && passedOn == 2);
+    }
+}
+
 static if (ENABLE_OPENGL) {
     import bindbc.opengl;
     import dlangui.graphics.gldrawbuf;
@@ -2256,6 +2370,13 @@ int sdlmain(string[] args) {
         return 2;
     }
     scope(exit)SDL_Quit();
+    version (SDLX11Desktop) {
+        import core.stdc.string : strcmp;
+        const(char)* videoDriver = SDL_GetCurrentVideoDriver();
+        if (videoDriver !is null && strcmp(videoDriver, "x11") == 0)
+            installSendEventBadWindowHandler();
+    }
+    version (SDLX11Desktop) scope(exit) uninstallSendEventBadWindowHandler(); // before SDL_Quit
 
     USER_EVENT_ID = cast(SDL_EventType)SDL_RegisterEvents(1);
     TIMER_EVENT_ID = cast(SDL_EventType)SDL_RegisterEvents(1);
