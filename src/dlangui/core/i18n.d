@@ -493,9 +493,12 @@ private final class UIStringList {
         return count > 0;
     }
 
-    /// convert to utf32 and split by lines (detecting line endings)
+    /// convert to utf32 and split by lines (detecting line endings); a byte order mark at the start is skipped (#1386:
+    /// it became part of the first key, which was then never found)
     static dstring[] splitLines(string src) @safe {
         dstring dsrc = toUTF32(src);
+        if (dsrc.length && dsrc[0] == '\uFEFF')
+            dsrc = dsrc[1 .. $];
         dstring[] split1 = split(dsrc, "\r\n");
         dstring[] split2 = split(dsrc, "\r");
         dstring[] split3 = split(dsrc, "\n");
@@ -520,7 +523,7 @@ private final class UIStringList {
                 }
                 res = load(splitLines(s)) || res;
             } catch (Exception e) {
-                Log.e("Cannot read string resources from file ", filename);
+                Log.e("Cannot read string resources from file ", filename, ": ", e.msg); // e.g. not UTF-8
             }
         }
         return res;
@@ -558,5 +561,9 @@ private UIStringTranslator _i18n;
     assert(list.load(UIStringList.splitLines("KEY_A=value a\r\n  KEY_B = b\r\nno equals sign\r\n=no key\r\n")));
     assert(list.get("KEY_A") == "value a"d && list.get("KEY_B") == " b"d && list.get("missing") is null);
     assert(UIStringList.splitLines("a\nb\nc") == ["a"d, "b"d, "c"d] && UIStringList.splitLines("a\rb") == ["a"d, "b"d]);
+    // a byte order mark at the start of the file isn't part of the first key; elsewhere it is kept (#1386)
+    assert(list.load(UIStringList.splitLines("\uFEFFKEY_C=c\nKEY_D=\uFEFFd\n")));
+    assert(list.get("KEY_C") == "c"d && list.get("\uFEFFKEY_C") is null && list.get("KEY_D") == "\uFEFFd"d);
+    assert(UIStringList.splitLines("\uFEFF") == UIStringList.splitLines("")); // only the mark: as an empty file
 }
 
