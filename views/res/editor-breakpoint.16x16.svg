@@ -1,0 +1,6 @@
+<!-- DlangUI editor breakpoint mark (#1406): a red stop sign with a light rim, 2 px inside the square so that a
+     bookmark on the same line stays visible at its sides. Boost Software License 1.0, see LICENSE.txt. -->
+<svg width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg">
+<path d="M5.51 2H10.49L14 5.51V10.49L10.49 14H5.51L2 10.49V5.51Z" fill="#FFFFFF"/>
+<path d="M5.93 3H10.07L13 5.93V10.07L10.07 13H5.93L3 10.07V5.93Z" fill="#E5222D"/>
+</svg>

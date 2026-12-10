@@ -169,6 +169,9 @@
     <color id="sample_color_argb" value="#48CF"/>
     <color id="sample_color_rrggbb" value="#80C0F0"/>
     <color id="sample_color_aarrggbb" value="#4080C0F0"/>
+    <!-- breakpoint mark of editors (#1406): an image (SVG or PNG); "@null" draws the square in
+         editor_left_pane_line_icon_color_breakpoint instead -->
+    <drawable id="editor_left_pane_line_icon_breakpoint" value="editor-breakpoint"/>
     <drawable id="btn_check" value="btn_check"/>
     <drawable id="btn_radio" value="btn_radio"/>
     <drawable id="scrollbar_button_up" value="scrollbar_btn_up"/>
