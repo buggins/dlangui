@@ -257,13 +257,16 @@ enum EditStateMark : ubyte {
     saved,
 }
 
-/// a line icon an edit, undo or redo removed with its line, for the undo or redo that puts it back (#1388)
+/// a line icon an edit, undo or redo removed with its line (#1388), or moved with the end of its line onto the line
+/// that text joined (#1390), for the undo or redo that puts it back
 private struct RemovedLineIcon {
     LineIcon icon;
     /// its line before the change
     int line;
     /// `LineIcons.clearCount()` of its type then: it isn't put back after the application cleared the type
     uint clearCount;
+    /// the line it was moved to, -1 if it was removed
+    int joinedLine = -1;
 }
 
 /// edit operation details for EditableContent
@@ -295,10 +298,11 @@ class EditOperation {
     @property ref dstring[] oldContent() { return _oldContent; }
     @property void oldContent(dstring[] content) { _oldContent = content; }
 
-    /// line icons (breakpoints, bookmarks) the operation (an edit or a redo) removed with their lines: undoing it
-    /// adds them back (#1388)
+    /// line icons (breakpoints, bookmarks) the operation (an edit or a redo) removed with their lines, or moved onto
+    /// a joined line: undoing it puts them back (#1388, #1390)
     private RemovedLineIcon[] _removedLineIcons;
-    /// line icons undoing the operation removed (on lines it had inserted): redoing it adds them back (#1388)
+    /// line icons undoing the operation removed (on lines it had inserted) or moved onto a joined line: redoing it
+    /// puts them back (#1388, #1390)
     private RemovedLineIcon[] _removedByUndoLineIcons;
 
     this(EditAction action) {
@@ -1110,16 +1114,20 @@ class EditableContent {
             updateTokenProps(rangeAfter.start.line, rangeAfter.end.line + 1);
         LineIcon[] moved;
         LineIcon[] removed;
-        bool iconsChanged = _lineIcons.updateLinePositions(rangeBefore, rangeAfter, moved, removed);
-        // the icons removed with their lines come back with the undo or redo of the change (#1388); merged edits are
-        // within a line and remove none
+        LineIcon[] joined;
+        // the text after the change on its last line, if any, came from the end line of the range before (#1390)
+        bool endTextLeft = rangeAfter.end.line < _lines.length && _lines[rangeAfter.end.line].length > rangeAfter.end.pos;
+        bool iconsChanged = _lineIcons.updateLinePositions(rangeBefore, rangeAfter, endTextLeft, moved, removed, joined);
+        // the icons removed with their lines, or moved onto a joined line, come back with the undo or redo of the
+        // change (#1388, #1390); merged edits are within a line and remove or move none
+        auto changedIcons = removedLineIcons(removed, joined, rangeBefore.end.line);
         if (undoRedo == UndoRedo.undo) {
             restoreLineIcons(op._removedLineIcons, moved, iconsChanged);
-            op._removedByUndoLineIcons = removedLineIcons(removed);
+            op._removedByUndoLineIcons = changedIcons;
         } else {
             if (undoRedo == UndoRedo.redo)
                 restoreLineIcons(op._removedByUndoLineIcons, moved, iconsChanged);
-            op._removedLineIcons = removedLineIcons(removed);
+            op._removedLineIcons = changedIcons;
         }
         if (iconsChanged && marksChanged.assigned)
             marksChanged(this, moved, removed);
@@ -1128,21 +1136,32 @@ class EditableContent {
             contentChanged(this, op, rangeBefore, rangeAfter, source);
     }
 
-    /// `removed` (just removed with their lines, their lines still those before the change) to keep for an undo or
-    /// redo (#1388)
-    private RemovedLineIcon[] removedLineIcons(LineIcon[] removed) {
+    /// `removed` (just removed with their lines, their lines still those before the change) and `joined` (moved from
+    /// `endLine`, the end line of the change, onto the line its text joined), to keep for an undo or redo (#1388,
+    /// #1390)
+    private RemovedLineIcon[] removedLineIcons(LineIcon[] removed, LineIcon[] joined, int endLine) {
         RemovedLineIcon[] res;
         foreach (icon; removed)
             res ~= RemovedLineIcon(icon, icon.line, _lineIcons.clearCount(icon.type));
+        foreach (icon; joined)
+            res ~= RemovedLineIcon(icon, endLine, _lineIcons.clearCount(icon.type), icon.line);
         return res;
     }
 
     /// puts back line icons a change removed with their lines, at their lines then (#1388): not if the application
     /// cleared their type since, or has them or an icon for the same object in the list (icons set since are on lines
-    /// that move with the text, so they can't be on these lines)
+    /// that move with the text, so they can't be on these lines). Icons the change moved onto a joined line go back to
+    /// their line if they are still on the joined line (the undo of a join onto the start line leaves them there; other
+    /// undos already moved them back; not if the application moved them since) (#1390)
     private void restoreLineIcons(RemovedLineIcon[] icons, ref LineIcon[] moved, ref bool changed) {
         foreach (r; icons) {
-            if (_lineIcons.clearCount(r.icon.type) != r.clearCount || _lineIcons.contains(r.icon)
+            if (_lineIcons.clearCount(r.icon.type) != r.clearCount)
+                continue;
+            if (r.joinedLine >= 0) {
+                if (!_lineIcons.contains(r.icon) || r.icon.line != r.joinedLine)
+                    continue;
+                _lineIcons.remove(r.icon); // added back below in its place in the list
+            } else if (_lineIcons.contains(r.icon)
                     || (r.icon.objectParam && _lineIcons.containsObject(r.icon.objectParam)))
                 continue;
             r.icon.line = r.line;
@@ -2380,10 +2399,21 @@ struct LineIcons {
         }
         return null;
     }
-    /// update mark position lines after text change, returns true if any of marks were moved or removed
+    /// update mark position lines after text change, returns true if any of marks were moved or removed. Both ranges
+    /// start at the same position, as in the changes of `EditableContent`; text is left on the end line of
+    /// `rangeBefore` after it
     bool updateLinePositions(TextRange rangeBefore, TextRange rangeAfter, ref LineIcon[] moved, ref LineIcon[] removed) {
+        LineIcon[] joined;
+        return updateLinePositions(rangeBefore, rangeAfter, true, moved, removed, joined);
+    }
+
+    /// ditto; `endTextLeft`: the end line of `rangeBefore` has text after it, which joins the last new line (#1390).
+    /// `joined` gets the icons that went with that text (they are in `moved` too)
+    bool updateLinePositions(TextRange rangeBefore, TextRange rangeAfter, bool endTextLeft, ref LineIcon[] moved,
+            ref LineIcon[] removed, ref LineIcon[] joined) {
         moved = null;
         removed = null;
+        joined = null;
         bool res = false;
         // whole lines replaced, removed or inserted (all positions at column 0, #1279): the line the old range ends at
         // isn't touched and moves with the following lines; replaced lines keep their icons while new lines remain
@@ -2410,26 +2440,49 @@ struct LineIcons {
             }
             return res;
         }
+        // other changes: the start line keeps its icons (its text before the range stays on it); lines inside the range
+        // keep theirs while new lines remain, as above (#1392: they moved by the line count change, even before the
+        // range); the end line's text after the range joins the last new line, and its icons go with it unless that
+        // line has an icon of the same type (#1390: they were removed); without such text they are removed; the
+        // following lines move
+        int startLine = rangeBefore.start.line;
+        int endLine = rangeBefore.end.line;
+        int newEndLine = rangeAfter.end.line;
+        int deltaLines = newEndLine - endLine;
+        if (!deltaLines)
+            return false; // within a line, or lines replaced by as many
+        LineIcon[] endIcons;
         for (int i = _len - 1; i >= 0; i--) {
             LineIcon item = _items[i];
-            if (rangeBefore.start.line > item.line && rangeAfter.start.line > item.line)
-                continue; // line is before ranges
-            else if (rangeBefore.start.line < item.line || rangeAfter.start.line < item.line) {
-                // line is fully after change
-                int deltaLines = rangeAfter.end.line - rangeBefore.end.line;
-                if (!deltaLines)
-                    continue;
-                if (deltaLines < 0 && rangeBefore.end.line >= item.line && rangeAfter.end.line < item.line) {
-                    // remove
-                    removed ~= item;
-                    remove(i);
-                    res = true;
-                } else {
-                    // move
-                    item.line += deltaLines;
-                    moved ~= item;
-                    res = true;
-                }
+            if (item.line <= startLine)
+                continue;
+            if (item.line > endLine) {
+                item.line += deltaLines;
+                moved ~= item;
+            } else if (item.line == endLine && endTextLeft) {
+                endIcons ~= item;
+                remove(i); // added back below in its place in the list
+            } else if (item.line == endLine || item.line >= newEndLine) {
+                removed ~= item;
+                remove(i);
+            } else {
+                continue;
+            }
+            res = true;
+        }
+        // the types the joined line has before the end line's icons come (two of a type from the end line both move)
+        bool[LineIconType.max + 1] taken;
+        foreach (i; 0 .. _len)
+            if (_items[i].line == newEndLine)
+                taken[_items[i].type] = true;
+        foreach_reverse (item; endIcons) { // in list order
+            if (taken[item.type]) {
+                removed ~= item; // still on its line, as the other removed icons
+            } else {
+                item.line = newEndLine;
+                add(item);
+                moved ~= item;
+                joined ~= item;
             }
         }
         return res;
@@ -3582,4 +3635,108 @@ unittest {
     // Go to next/previous bookmark picks by list order: the nearest one, not the first added
     assert(icons.findNext(LineIconType.bookmark, 4, 1) is bm5);
     assert(icons.findNext(LineIconType.bookmark, 6, -1) is bm5);
+}
+
+/// a change that ends inside a line joins that line's rest to its last new line: the line's icons go with it (unless
+/// that line has one of the type), undo and redo move them back and forth; icons of lines inside the changed range
+/// stay while new lines remain, else they are removed (#1390, #1392)
+unittest {
+    static class MarksListener : EditableContentMarksChangeListener {
+        LineIcon[] moved, removed;
+        void onMarksChange(EditableContent content, LineIcon[] movedMarks, LineIcon[] removedMarks) {
+            moved = movedMarks;
+            removed = removedMarks;
+        }
+    }
+    auto content = new EditableContent(true);
+    scope(exit) destroy(content);
+    auto listener = new MarksListener();
+    content.marksChanged = listener;
+    void replace(int startLine, int startPos, int endLine, int endPos, dstring[] text) {
+        content.performOperation(new EditOperation(EditAction.Replace,
+                TextRange(TextPosition(startLine, startPos), TextPosition(endLine, endPos)), text), null);
+    }
+    void setText(dstring text) { // the text setter keeps the icons
+        content.text = text;
+        foreach (type; [LineIconType.bookmark, LineIconType.breakpoint, LineIconType.error])
+            content.lineIcons.removeByType(type);
+    }
+    // #1390: "c" joins "a"; its bookmark goes with it and sorts before the breakpoint of that line
+    setText("a\nb\nc"d);
+    auto breakpoint = new LineIcon(LineIconType.breakpoint, 0);
+    content.lineIcons.add(breakpoint);
+    content.lineIcons.toggleBookmark(2);
+    LineIcon bookmark = content.lineIcons.findByLineAndType(2, LineIconType.bookmark);
+    replace(0, 1, 2, 0, [""d]);
+    assert(content.text == "ac"d);
+    assert(content.lineIcons.length == 2 && content.lineIcons[0] is bookmark && bookmark.line == 0);
+    assert(listener.moved == [bookmark] && listener.removed.length == 0);
+    assert(content.undo(null) && content.text == "a\nb\nc"d);
+    assert(bookmark.line == 2 && listener.moved == [bookmark] && content.lineIcons[1] is bookmark);
+    assert(content.redo(null) && bookmark.line == 0 && content.lineIcons[0] is bookmark);
+    assert(content.undo(null) && bookmark.line == 2 && breakpoint.line == 0 && content.lineIcons.length == 2);
+    // a bookmark on the joined line stays; the one of the end line is removed, and comes back with undo
+    content.lineIcons.toggleBookmark(0);
+    LineIcon first = content.lineIcons.findByLineAndType(0, LineIconType.bookmark);
+    replace(0, 1, 2, 0, [""d]);
+    assert(content.lineIcons.findByType(LineIconType.bookmark) == [first] && listener.removed == [bookmark]);
+    assert(content.undo(null) && first.line == 0 && bookmark.line == 2 && content.lineIcons.length == 3);
+    // two icons of a type on the end line both move (one of the joined line's types only blocks); undo: both back
+    setText("a\nb\nc"d);
+    auto error1 = new LineIcon(LineIconType.error, 2);
+    auto error2 = new LineIcon(LineIconType.error, 2);
+    content.lineIcons.add(error1);
+    content.lineIcons.add(error2);
+    replace(0, 1, 2, 0, [""d]);
+    assert(error1.line == 0 && error2.line == 0 && content.lineIcons.length == 2 && listener.removed.length == 0);
+    assert(content.undo(null) && error1.line == 2 && error2.line == 2 && content.lineIcons.length == 2);
+    // no text of the end line left (deleted to its end): its icons are removed, not moved; undo brings them back
+    setText("x\nfoo\nbar"d);
+    breakpoint = new LineIcon(LineIconType.breakpoint, 2);
+    content.lineIcons.add(breakpoint);
+    replace(0, 1, 2, 3, [""d]);
+    assert(content.text == "x"d && content.lineIcons.length == 0 && listener.removed == [breakpoint]);
+    assert(content.undo(null) && content.lineIcons.length == 1 && breakpoint.line == 2);
+    // an icon the application moved after the join stays where the application put it
+    setText("a\nb\nc\nd"d);
+    content.lineIcons.toggleBookmark(2);
+    bookmark = content.lineIcons.findByLineAndType(2, LineIconType.bookmark);
+    replace(0, 1, 2, 0, [""d]);
+    assert(content.text == "ac\nd"d && bookmark.line == 0);
+    content.lineIcons.remove(bookmark);
+    bookmark.line = 1;
+    content.lineIcons.add(bookmark);
+    assert(content.undo(null) && content.text == "a\nb\nc\nd"d && bookmark.line == 3); // moved with "d"
+    // an undo that joins lines: redo moves the icon back to its line
+    setText("ab\nc"d);
+    replace(0, 1, 0, 1, [""d, "X"d]);
+    assert(content.text == "a\nXb\nc"d);
+    content.lineIcons.toggleBookmark(1);
+    bookmark = content.lineIcons.findByLineAndType(1, LineIconType.bookmark);
+    assert(content.undo(null) && content.text == "ab\nc"d && bookmark.line == 0);
+    assert(content.redo(null) && content.text == "a\nXb\nc"d && bookmark.line == 1 && listener.moved == [bookmark]);
+    // #1392: lines 3-6 replaced by 2 lines: the bookmark of line 4 is removed, not moved to line 2; the breakpoint of
+    // line 6 joins line 4, the error mark of line 7 moves to line 5
+    setText("0\n1\n2\n3\n4\n5\n66\n7"d);
+    content.lineIcons.add(new LineIcon(LineIconType.error, 3));
+    content.lineIcons.toggleBookmark(4);
+    content.lineIcons.add(new LineIcon(LineIconType.breakpoint, 6));
+    content.lineIcons.add(new LineIcon(LineIconType.error, 7));
+    replace(3, 1, 6, 1, ["X"d, "Y"d]);
+    assert(content.text == "0\n1\n2\n3X\nY6\n7"d);
+    assert(content.lineIcons.length == 3 && listener.removed.length == 1 && listener.removed[0].type == LineIconType.bookmark);
+    assert(content.lineIcons[0].line == 3 && content.lineIcons[0].type == LineIconType.error);
+    assert(content.lineIcons[1].line == 4 && content.lineIcons[1].type == LineIconType.breakpoint);
+    assert(content.lineIcons[2].line == 5 && content.lineIcons[2].type == LineIconType.error);
+    assert(content.undo(null) && content.lineIcons.length == 4);
+    assert(content.lineIcons.findByLineAndType(4, LineIconType.bookmark) && content.lineIcons.findByLineAndType(6, LineIconType.breakpoint));
+    assert(content.lineIcons.findByLineAndType(7, LineIconType.error) && content.lineIcons.findByLineAndType(3, LineIconType.error));
+    // replaced by 3 lines: the bookmark of line 4 stays, sorted after the error mark of line 3
+    replace(3, 1, 6, 1, ["X"d, "Y"d, "Z"d]);
+    assert(content.lineIcons.length == 4 && listener.removed.length == 0);
+    assert(content.lineIcons[1].line == 4 && content.lineIcons[1].type == LineIconType.bookmark);
+    assert(content.lineIcons[2].line == 5 && content.lineIcons[2].type == LineIconType.breakpoint);
+    assert(content.lineIcons[3].line == 6 && content.lineIcons[3].type == LineIconType.error);
+    assert(content.undo(null) && content.lineIcons.findByLineAndType(6, LineIconType.breakpoint));
+    assert(content.lineIcons.findByLineAndType(4, LineIconType.bookmark) && content.lineIcons.findByLineAndType(7, LineIconType.error));
 }
