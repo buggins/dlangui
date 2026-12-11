@@ -305,6 +305,62 @@ private string decodeSettingsText(C)(const(ubyte)[] data, bool bigEndian) @safe 
     return toUTF8(chars);
 }
 
+/// the fewest digits that textToDouble() reads as the same number, 15 to 17 (#1426: to!string keeps only 6);
+/// for finite numbers; whole numbers end in .0, to be loaded as FLOAT, not as INTEGER
+private string doubleToText(double v) @safe {
+    import std.format : format;
+    import std.string : indexOfAny;
+    string res = to!string(v); // if no text with more digits can be read
+    foreach (digits; 15 .. 18) {
+        string s = format("%.*g", digits, v);
+        if (s.indexOfAny(".e") < 0)
+            s ~= ".0";
+        double d;
+        try
+            d = textToDouble(s);
+        catch (Exception e) // may be out of range after rounding
+            continue;
+        res = s;
+        if (d == v)
+            break;
+    }
+    return res;
+}
+
+/// converts a JSON number to double; throws if it's out of range
+private double textToDouble(string s) @safe {
+    // Up to 2^53 and 10^22 the number and the power of ten are exact as double, so that the result of one operation is
+    // rounded correctly. to!double calculates in real, and where real is no wider than double (macOS on ARM,
+    // LDC on Windows) it reads 0.3 as 0.30000000000000004.
+    static immutable double[23] powersOfTen = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12,
+            1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22];
+    enum ulong maxExact = 1UL << double.mant_dig;
+    ulong n;
+    int exponent;
+    bool afterPoint;
+    foreach (i, ch; s) {
+        if (ch == '-' && i == 0)
+            continue;
+        if (ch == '.') {
+            afterPoint = true;
+        } else if (ch == 'e' || ch == 'E') {
+            exponent += to!int(s[i + 1 .. $]);
+            break;
+        } else {
+            n = n * 10 + (ch - '0');
+            if (n > maxExact)
+                return to!double(s);
+            if (afterPoint)
+                exponent--;
+        }
+    }
+    if (exponent < -22 || exponent > 22)
+        return to!double(s);
+    double v = n;
+    v = exponent < 0 ? v / powersOfTen[-exponent] : v * powersOfTen[exponent];
+    return s[0] == '-' ? -v : v;
+}
+
 /// setting object
 final class Setting {
 @safe:
@@ -1629,7 +1685,7 @@ final class Setting {
             case FLOAT:
                 import std.math : isFinite;
                 // JSON has no NaN and infinity (#1421: they were written as nan and inf, which can't be loaded)
-                buf.append(isFinite(_store.floating) ? to!string(_store.floating) : "null");
+                buf.append(isFinite(_store.floating) ? doubleToText(_store.floating) : "null");
                 break;
             case TRUE:
                 buf.append("true");
@@ -1967,7 +2023,7 @@ final class Setting {
             double toDouble() {
                 double v;
                 try
-                    v = to!double(json[start .. pos]);
+                    v = textToDouble(json[start .. pos]);
                 catch (Exception e)
                     error("number out of range");
                 if (isInfinity(v))
@@ -2809,5 +2865,52 @@ unittest {
         auto loaded = new Setting();
         loaded.parseJSON(s.toJSON());
         assert(loaded.getFloating("f", 1.5) == 1.5);
+    }
+}
+
+// floating point numbers: toJSON() writes enough digits to load the same number (#1426)
+@safe unittest {
+    import std.math : isClose;
+    static string saved(double v) {
+        auto s = new Setting();
+        s.floating = v;
+        return s.toJSON(false);
+    }
+    static double loaded(string text) {
+        auto s = new Setting();
+        s.parseJSON(text);
+        assert(s.type == SettingType.FLOAT, text);
+        return s.floating;
+    }
+    // as many digits as needed
+    assert(saved(0.8) == "0.8" && saved(0.3) == "0.3" && saved(-2.5) == "-2.5");
+    assert(saved(100000.5) == "100000.5" && saved(1e30) == "1e+30");
+    // whole numbers load as FLOAT
+    assert(saved(0) == "0.0" && saved(1) == "1.0" && saved(-1234567) == "-1234567.0");
+    assert(saved(0.1234567890123) == "0.1234567890123" && saved(1e-7) == "1e-07");
+    // numbers of up to 15 digits are read exactly
+    foreach (value; [0.0, 0.1, 0.2, 0.3, 0.6, 0.7, 0.8, 1.2, -0.3, -2.5, 100000.5, 1234567.0, 1e22, 1.5e6, 1e-7,
+            0.1234567890123, 123456789.012345, -999999999999999.0]) {
+        assert(loaded(saved(value)) == value, saved(value));
+    }
+    assert(loaded("0.3") == 0.3 && loaded("3e-1") == 0.3 && loaded("-30E-2") == -0.3 && loaded("0.03e+1") == 0.3);
+    // more digits: the last one may be wrong if real is no wider than double
+    foreach (value; [1.0 / 3, 0.30000000000000004, 9007199254740993.0, 123456789012345678.0, 1e23, 1.2345678901234567e-30,
+            -1e300, 1e-300, double.min_normal]) {
+        immutable v = loaded(saved(value));
+        assert(isClose(v, value, 1e-14), saved(value));
+        static if (real.mant_dig > double.mant_dig)
+            assert(v == value, saved(value));
+    }
+    // rounding the largest number can make it too big: what is saved must load
+    assert(isClose(loaded(saved(double.max)), double.max, 1e-5) && isClose(loaded(saved(-double.max)), -double.max, 1e-5));
+    // out of range
+    foreach (bad; ["1e400", "-1e+400", "1e99999999999"]) {
+        bool failed;
+        try
+            loaded(bad);
+        catch (Exception e)
+            failed = true;
+        assert(failed, bad);
     }
 }
