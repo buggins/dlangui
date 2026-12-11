@@ -1627,7 +1627,9 @@ final class Setting {
                 buf.append(to!string(_store.uinteger));
                 break;
             case FLOAT:
-                buf.append(to!string(_store.floating));
+                import std.math : isFinite;
+                // JSON has no NaN and infinity (#1421: they were written as nan and inf, which can't be loaded)
+                buf.append(isFinite(_store.floating) ? to!string(_store.floating) : "null");
                 break;
             case TRUE:
                 buf.append("true");
@@ -1983,7 +1985,7 @@ final class Setting {
                 }
                 if (ch == 'e' || ch == 'E') {
                     ch = nextChar;
-                    if (ch == '-')
+                    if (ch == '-' || ch == '+') // toJSON() writes 1e+06 (#1421)
                         ch = nextChar;
                     if (!isDigit(ch))
                         error("error while parsing number");
@@ -2775,5 +2777,37 @@ unittest {
             bytes("{\"a\": \"", false) ~ ubyte(0xC4) ~ bytes("\"}", false)]) {
         write(fn, bad);
         assert(!(new SettingsFile(fn)).loaded);
+    }
+}
+
+// floating point numbers: toJSON() writes only what can be loaded (#1421)
+@safe unittest {
+    import std.math : isClose;
+    auto s = new Setting();
+    immutable double[] values = [1e30, 1.5e6, -2.5e10, 1e-7, 0.5, -1e300];
+    foreach (value; values) {
+        s.setFloating("f", value);
+        auto loaded = new Setting();
+        loaded.parseJSON(s.toJSON());
+        assert(loaded["f"].type == SettingType.FLOAT && isClose(loaded["f"].floating, value, 1e-5), s.toJSON());
+    }
+    s.parseJSON(`{"a": 1e+3, "b": 2.5E+2, "c": 25e-1}`);
+    assert(s["a"].floating == 1000 && s["b"].floating == 250 && s["c"].floating == 2.5);
+    foreach (bad; ["1e+", "1e+-1", "1e-+1", "1e++1", "1+1e1", "+1"]) {
+        bool failed;
+        try {
+            (new Setting()).parseJSON(`{"a": ` ~ bad ~ `}`);
+        } catch (Exception e)
+            failed = true;
+        assert(failed, bad);
+    }
+    // no number: null
+    foreach (value; [double.nan, -double.nan, double.infinity, -double.infinity]) {
+        s = new Setting();
+        s.setFloating("f", value);
+        assert(s.toJSON(false) == `{"f":null}`);
+        auto loaded = new Setting();
+        loaded.parseJSON(s.toJSON());
+        assert(loaded.getFloating("f", 1.5) == 1.5);
     }
 }
