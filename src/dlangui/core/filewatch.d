@@ -32,7 +32,8 @@ enum FileChangeKind : ubyte {
     deleted,
     /// the file was missing and is there now
     created,
-    /// changes may have been missed (a watcher's event queue overflowed): read the state again
+    /// changes may have been missed (a watcher's event queue overflowed, or the file is as remembered now, after
+    /// `FileWatchSubscription.recheck()`): read the state again
     overflow,
 }
 
@@ -503,8 +504,10 @@ final class FileWatchSubscription {
     private bool _deliveryQueued;
     private bool _cancelled;
     private bool _wantChecksum;             // file: the baseline has a checksum, so the service computes them
-    private bool _needsCheck = true;        // file: compare with the disk at the next scan (new, or update())
-    private bool _changeDelivered;          // file: the handler was last called for a state other than the baseline
+    private bool _needsCheck = true;        // file: compare with the disk at the next scan (new, update(), recheck())
+    private bool _reportNext;               // file: the next scan reports the file in any case (recheck())
+    private ulong _recheckGeneration;       // file: scans started before recheck(): they may have read it before
+    private bool _changeDelivered;          // file: the subscriber last saw a state other than the baseline
 
     private this(FileWatchService service, CustomEventTarget target, string path, bool isDirectory,
             FileChangeHandler handler) {
@@ -542,7 +545,32 @@ final class FileWatchSubscription {
         _reported = newBaseline;
         _wantChecksum = newBaseline.hasChecksum;
         _needsCheck = true; // the next scan compares the new baseline with the disk
+        _reportNext = false;
         _changeDelivered = false;
+    }
+
+    /**
+    The handler is called once after the next scan, also if the file is as the baseline then (as
+    `FileChangeKind.overflow`): for a subscriber that read the file itself and found it changed before the service did.
+    The service may never see that change if the file comes back as it was soon (#1401). `update()` and
+    `cancelRecheck()` take it back.
+    */
+    void recheck() {
+        assert(!_isDirectory, "recheck() is for file subscriptions");
+        immutable ulong generation = _service.scanGeneration;
+        _mutex.lock();
+        scope (exit) _mutex.unlock();
+        _recheckGeneration = generation;
+        _needsCheck = true;
+        _reportNext = true;
+        _changeDelivered = true; // not dropped if the file is back as the baseline when the handler is to be called
+    }
+
+    /// takes back a `recheck()` that no scan has reported the file for yet
+    void cancelRecheck() {
+        _mutex.lock();
+        scope (exit) _mutex.unlock();
+        _reportNext = false;
     }
 
     /// stops the notifications: the handler is not called after this returns (idempotent)
@@ -590,11 +618,11 @@ final class FileWatchSubscription {
         if (!_isDirectory) {
             bool changed = stillChanged(baseline, changes[$ - 1].state);
             // the app's own save, or changed and changed back; but a file back as the baseline after a change the
-            // handler was called for is news (#1387: an editor kept showing "deleted" for a file that came back)
+            // subscriber saw is news (#1387: an editor kept showing "deleted" for a file that came back)
             if (!changed && !changeDelivered)
                 return;
             _mutex.lock();
-            _changeDelivered = changed; // update() is a UI-thread call: it can't have come meanwhile
+            _changeDelivered = changed; // update() and recheck() are UI-thread calls: they can't have come meanwhile
             _mutex.unlock();
         }
         handler(this, changes); // on the UI thread, outside the lock
@@ -835,6 +863,13 @@ final class FileWatchService {
         return _files.length + _directories.length;
     }
 
+    // the number of scans started
+    private @property ulong scanGeneration() {
+        _lock.lock();
+        scope (exit) _lock.unlock();
+        return _scanGeneration;
+    }
+
     private CustomEventTarget resolveTarget(CustomEventTarget target) {
         if (!target && defaultTarget)
             target = defaultTarget();
@@ -918,7 +953,7 @@ final class FileWatchService {
         foreach (w; files) {
             if (aborted && aborted())
                 return;
-            scanFile(w, now, settle);
+            scanFile(w, now, settle, generation);
         }
         foreach (w; directories) {
             if (aborted && aborted())
@@ -940,7 +975,7 @@ final class FileWatchService {
         return false;
     }
 
-    private void scanFile(WatchedFile w, MonoTime now, Duration settle) {
+    private void scanFile(WatchedFile w, MonoTime now, Duration settle, ulong generation) {
         FileState current = FileState.read(w.path);
         if (current.unknown)
             return; // no news: check again later
@@ -948,7 +983,7 @@ final class FileWatchService {
             if (w.observedValid && sameMetadata(w.observed, current)) {
                 // no change on disk; a new subscription or a new baseline is still compared with it
                 if (anyNeedsCheck(w))
-                    reportFile(w, current);
+                    reportFile(w, current, generation);
                 return;
             }
             // first scan, or a change: wait until it stays the same for the settle time
@@ -967,11 +1002,11 @@ final class FileWatchService {
         w.isSettling = false;
         w.observed = current;
         w.observedValid = true;
-        reportFile(w, current);
+        reportFile(w, current, generation);
     }
 
     // compares the settled state with each subscription's last reported state; queues and posts the changes
-    private void reportFile(WatchedFile w, FileState current) {
+    private void reportFile(WatchedFile w, FileState current, ulong generation) {
         FileWatchSubscription[] subs;
         _lock.lock();
         subs = w.subscriptions.dup;
@@ -995,11 +1030,17 @@ final class FileWatchService {
             }
             s._mutex.lock();
             scope (exit) s._mutex.unlock();
-            s._needsCheck = false;
+            immutable bool reportNext = s._reportNext && generation > s._recheckGeneration;
+            s._needsCheck = s._reportNext && !reportNext; // recheck() waits for the next scan
             // against the current baseline: update() may have come meanwhile
             FileChangeKind kind = s._reported.compareTo(state);
-            if (kind == FileChangeKind.unchanged)
-                continue;
+            if (reportNext)
+                s._reportNext = false;
+            if (kind == FileChangeKind.unchanged) {
+                if (!reportNext)
+                    continue;
+                kind = FileChangeKind.overflow;
+            }
             s._reported = state;
             // posted under the lock: once cancel() has returned, nothing is posted to the target
             if (s.queueChange(FileChange(kind, w.path, state)))
@@ -1007,7 +1048,7 @@ final class FileWatchService {
         }
     }
 
-    // true if a subscription of the watched file wants a comparison with the disk (new, or update())
+    // true if a subscription of the watched file wants a comparison with the disk (new, update(), recheck())
     private bool anyNeedsCheck(WatchedFile w) {
         FileWatchSubscription[] subs;
         _lock.lock();
@@ -1855,4 +1896,89 @@ unittest {
     put("six\n", 50);
     target.run();
     assert(calls == 5);
+}
+
+// recheck(): the handler is called once after the next scan, whatever the file is then; for a change that the
+// subscriber found before a scan did (#1401)
+unittest {
+    import std.conv : to;
+    import std.file : mkdirRecurse, rename, rmdirRecurse, tempDir, write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    string dir = buildPath(tempDir, "dlangui-filewatch-recheck-" ~ to!string(thisProcessID));
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    string fn = buildPath(dir, "a.txt"), away = buildPath(dir, "away.txt");
+    write(fn, "one\n");
+
+    auto svc = testService();
+    scope (exit) svc.stop();
+    auto target = new TestTarget();
+    FileChangeKind[] got;
+    auto sub = svc.watchFile(FileState.read(fn, true), (FileWatchSubscription s, const(FileChange)[] changes) {
+        got ~= changes[$ - 1].kind;
+    }, target);
+    void poll() {
+        svc.poll();
+        svc.poll();
+    }
+    // the handler calls of a scan
+    FileChangeKind[] scan() {
+        got = null;
+        poll();
+        target.run();
+        return got;
+    }
+    void remove() {
+        rename(fn, away);
+    }
+    void restore() { // the same file: not different from the last scan in any way
+        rename(away, fn);
+    }
+    assert(scan() == []);
+    // deleted, back before a scan
+    remove();
+    sub.recheck();
+    restore();
+    assert(scan() == [FileChangeKind.overflow]);
+    assert(scan() == []);
+    // still deleted: reported as deleted, once; then back
+    remove();
+    sub.recheck();
+    assert(scan() == [FileChangeKind.deleted]);
+    assert(scan() == []);
+    restore();
+    assert(scan() == [FileChangeKind.created]);
+    assert(scan() == []);
+    // back after a scan found it deleted, before the handler is called
+    remove();
+    sub.recheck();
+    poll();
+    restore();
+    got = null;
+    target.run();
+    assert(got == [FileChangeKind.deleted]); // (the state when it was found)
+    assert(scan() == []);
+    // a change reported already: once more
+    remove();
+    assert(scan() == [FileChangeKind.deleted]);
+    sub.recheck();
+    assert(scan() == [FileChangeKind.overflow]);
+    assert(scan() == []);
+    // taken back
+    sub.recheck();
+    sub.cancelRecheck();
+    assert(scan() == []);
+    // a scan that started before doesn't count: it may have read the file before
+    sub.recheck();
+    sub._recheckGeneration += 2; // as if the two scans of poll() had started before
+    assert(scan() == []);
+    assert(scan() == [FileChangeKind.overflow]);
+    assert(scan() == []);
+    // the file as it is becomes the baseline: nothing to call the handler for
+    sub.recheck();
+    sub.update(FileState.read(fn, true));
+    assert(scan() == []);
+    restore();
+    assert(scan() == [FileChangeKind.created]);
 }
