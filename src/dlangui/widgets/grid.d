@@ -1148,6 +1148,12 @@ class GridWidgetBase : ScrollWidgetBase, GridModelAdapter, MenuItemActionHandler
         override bool isPointInside(int x, int y) {
             return super.isPointInside(x, y) && visibleRect.isPointInside(x, y);
         }
+        /// removed from the window while editing, with the grid: cancelled, as for any lost focus (#1399)
+        override protected void handleFocusDropped() {
+            super.handleFocusDropped();
+            if (auto grid = cast(GridWidgetBase)parent)
+                grid.closeCellEditor(false);
+        }
     }
 
     /// true while a cell is edited
@@ -2620,6 +2626,28 @@ unittest {
     assert(grid.editCell(2, 1));
     grid.cellEditor.focusChange(grid.cellEditor, false);
     assert(!grid.isEditing && applied.length == 2);
+    // the grid is removed from its window (#1399)
+    {
+        import dlangui.graphics.drawbuf : DrawBufRef;
+        import dlangui.platforms.common.platform : Window;
+        import dlangui.widgets.layouts : VerticalLayout;
+        static class TestWindow : Window {
+            override void show() {}
+            override @property dstring windowCaption() const { return null; }
+            override @property void windowCaption(dstring caption) {}
+            override @property void windowIcon(DrawBufRef icon) {}
+            override void invalidate() {}
+            override void close() {}
+        }
+        auto window = new TestWindow();
+        scope(exit) destroy(window);
+        auto root = new VerticalLayout("root");
+        root.addChild(grid);
+        window.mainWidget = root;
+        assert(grid.editCell(2, 1) && window.focusedWidget is grid.cellEditor);
+        root.removeChild(grid);
+        assert(!grid.isEditing && grid.cellEditor.visibility == Visibility.Gone && applied.length == 2);
+    }
 
     // F2 edits the current cell (2, 1)
     assert(grid.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.F2, 0)) && grid.isEditing);

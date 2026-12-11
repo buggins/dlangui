@@ -799,6 +799,10 @@ class ListWidget : WidgetGroup, OnScrollHandler, OnAdapterChangeHandler {
         updateSelectedItemFocus();
     }
 
+    override protected void handleFocusDropped() {
+        updateSelectedItemFocus();
+    }
+
     /// ensure selected item is visible (scroll if necessary)
     void makeSelectionVisible() {
         if (_selectedItemIndex < 0)

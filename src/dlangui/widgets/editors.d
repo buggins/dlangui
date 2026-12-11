@@ -1365,18 +1365,21 @@ class EditWidgetBase : ScrollWidgetBase, EditableContentListener, MenuItemAction
     override protected void handleFocusChange(bool focused, bool receivedFocusFromKeyboard = false) {
         if (focused)
             startCaretBlinking();
-        else {
-            stopCaretBlinking();
-            cancelHoverTimer();
-
-            if(_deselectAllWhenUnfocused) {
-                _selectionRange.start = _caretPos;
-                _selectionRange.end = _caretPos;
-            }
-        }
+        else
+            handleFocusDropped();
         if(focused && _selectAllWhenFocusedWithTab && receivedFocusFromKeyboard)
             handleAction(ACTION_EDITOR_SELECT_ALL);
         super.handleFocusChange(focused);
+    }
+
+    override protected void handleFocusDropped() {
+        stopCaretBlinking();
+        cancelHoverTimer();
+
+        if(_deselectAllWhenUnfocused) {
+            _selectionRange.start = _caretPos;
+            _selectionRange.end = _caretPos;
+        }
     }
 
     //In word wrap mode, set by caretRect so ensureCaretVisible will know when to scroll

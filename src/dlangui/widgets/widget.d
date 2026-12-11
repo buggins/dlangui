@@ -312,6 +312,22 @@ public:
         invalidate();
         focusChange(this, focused);
     }
+    /// override to reset what the widget keeps while it has the focus (e.g. a timer): called when the widget is removed
+    /// from the window while focused, instead of `handleFocusChange()`; don't call handlers or change other widgets
+    protected void handleFocusDropped() {
+    }
+    /// clears the focus state without calling focus handlers: the window, for a widget that is being removed (#1399)
+    package(dlangui) void dropFocusState() {
+        if ((_state & State.Parent) != 0 && _parent !is null) {
+            _parent.dropFocusState();
+            return;
+        }
+        if (!(_state & (State.Focused | State.KeyboardFocused)))
+            return;
+        _state &= ~(State.Focused | State.KeyboardFocused);
+        invalidate();
+        handleFocusDropped();
+    }
     /// override to handle check changes
     protected void handleCheckChange(bool checked) {
         invalidate();
@@ -2021,37 +2037,41 @@ class WidgetGroup : Widget {
     override Widget insertChild(Widget item, int index) { return _children.insert(item,index).parent(this); }
     /// removes child, returns removed item
     override Widget removeChild(int index) {
-        Widget res = _children.remove(index);
-        if (res !is null)
-            res.parent = null;
-        return res;
+        assert(index >= 0 && index < _children.count, "child index out of range");
+        return detachChild(_children.get(index));
     }
     /// removes child by ID, returns removed item
     override Widget removeChild(string ID) {
-        Widget res = null;
         int index = _children.indexOf(ID);
         if (index < 0)
             return null;
-        res = _children.remove(index);
-        if (res !is null)
-            res.parent = null;
-        return res;
+        return detachChild(_children.get(index));
     }
     /// removes child, returns removed item
     override Widget removeChild(Widget child) {
-        Widget res = null;
-        int index = _children.indexOf(child);
+        if (_children.indexOf(child) < 0)
+            return null;
+        return detachChild(child);
+    }
+    /// removes the child, and the focus from it (#1399)
+    private Widget detachChild(Widget item) {
+        if (Window w = window)
+            w.beforeWidgetRemoved(item);
+        immutable int index = _children.indexOf(item); // now: in case a widget's handleFocusDropped() changed it
         if (index < 0)
             return null;
-        res = _children.remove(index);
-        if (res !is null)
-            res.parent = null;
-        return res;
+        _children.remove(index);
+        item.parent = null;
+        return item;
     }
     /// returns index of widget in child list, -1 if passed widget is not a child of this widget
     override int childIndex(Widget item) { return _children.indexOf(item); }
 
-	override void removeAllChildren(bool destroyObj = true) {
+    override void removeAllChildren(bool destroyObj = true) {
+        if (!destroyObj)
+            if (Window w = window)
+                for (int i = 0; i < _children.count; i++)
+                    w.beforeWidgetRemoved(_children.get(i));
         _children.clear(destroyObj);
     }
 
