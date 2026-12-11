@@ -2622,6 +2622,17 @@ struct ContentFileWatch {
         }
     }
 
+    /// the editor has found a change itself: the subscription calls the handler once after the next scan (#1401)
+    void recheck() {
+        if (_subscription)
+            _subscription.recheck();
+    }
+    /// takes it back: the change was handled
+    void cancelRecheck() {
+        if (_subscription)
+            _subscription.cancelRecheck();
+    }
+
     /// cancels the subscription (idempotent)
     void cancel() {
         if (_subscription)
@@ -2775,6 +2786,24 @@ unittest {
     w.sync(content, ExternalChangeMode.notify, target, &handler);
     assert(check() == 1);
     assert(check() == 0);
+    // a deleted file that the editor found itself, back before the next scan (#1401)
+    write(fn, "one line\n");
+    assert(content.load(fn));
+    w.sync(content, ExternalChangeMode.notify, target, &handler);
+    assert(check() == 0);
+    remove(fn);
+    assert(content.checkExternalChange() == FileChangeKind.deleted);
+    w.sync(content, ExternalChangeMode.notify, target, &handler);
+    w.recheck();
+    write(fn, "one line\n");
+    assert(check() == 1);
+    assert(check() == 0);
+    w.recheck();
+    w.cancelRecheck();
+    assert(check() == 0);
+    w.cancel();
+    w.recheck(); // no subscription
+    w.cancelRecheck();
 }
 
 /// handles clicks on EditorMessageBar buttons; messageId is the id passed to EditBox.showMessage
@@ -5240,6 +5269,10 @@ class EditBox : EditWidgetBase {
         FileChangeKind kind = _content.checkExternalChange();
         applyExternalChangeReaction(externalChangeReaction(kind, _content.modified, externalChangeMode, false));
         syncFileWatch();
+        // a change that the file watch didn't report, e.g. found when the editor got the focus: the file is checked
+        // again after the watch's next scan, which finds no change if the file comes back (the message would stay, #1401)
+        if (kind != FileChangeKind.unchanged && !_fileWatchChecking)
+            _fileWatch.recheck();
         return kind;
     }
 
@@ -5381,6 +5414,7 @@ class EditBox : EditWidgetBase {
             return true;
         }
         hideExternalChangeMessage();
+        _fileWatch.cancelRecheck(); // it would hide an error message shown below
         if (id == EditorActions.ReloadFile) {
             reloadAfterExternalChange();
         } else if (id == EditorActions.SaveFile) {
@@ -5412,6 +5446,7 @@ class EditBox : EditWidgetBase {
     }
 
     protected ContentFileWatch _fileWatch; // the content's file, while external changes are checked (#1307)
+    private bool _fileWatchChecking; // the file watch's handler is running
 
     /**
     Subscribes to the content's file with `FileWatchService`, cancels or moves the subscription, or gives it the
@@ -5430,7 +5465,12 @@ class EditBox : EditWidgetBase {
     protected void onFileWatchChange(FileWatchSubscription subscription, const(FileChange)[] changes) {
         if (subscription !is _fileWatch.subscription)
             return; // a subscription cancelled after the delivery was posted
-        checkExternalChange(); // reacts as the mode says, then gives the subscription the new baseline
+        _fileWatchChecking = true;
+        scope (exit) _fileWatchChecking = false;
+        // reacts as the mode says, then gives the subscription the new baseline
+        FileChangeKind kind = checkExternalChange();
+        if (kind == FileChangeKind.deleted && changes[$ - 1].state.exists)
+            _fileWatch.recheck(); // deleted since the scan: also found by the editor, not by the file watch (#1401)
     }
 
 
