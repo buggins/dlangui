@@ -1778,7 +1778,7 @@ final class Setting {
             static import std.ascii;
             return std.ascii.isAlphaNum(ch) || ch == '_';
         }
-        /// skip spaces and comments, return next available character
+        /// skip spaces and comments, return next available character (0 at the end of the text: pos is its length)
         @property char skipSpaces() {
             static import std.ascii;
             for(;pos < json.length;pos++) {
@@ -1799,24 +1799,31 @@ final class Setting {
                     continue;
                 } else if (ch == '/' && nextch == '*') {
                     // skip multiline /* */ comment
+                    immutable int start = pos;
                     pos += 2;
                     for(;pos < json.length;pos++) {
                         ch = json[pos];
                         nextch = pos + 1 < json.length ? json[pos + 1] : 0;
                         if (ch == '*' && nextch == '/') {
-                            pos += 2;
+                            pos++; // to the '/', the outer loop moves past it (#1419: it skipped one more character)
                             break;
                         }
+                    }
+                    if (pos >= json.length) {
+                        pos = start;
+                        error("the comment is not closed");
                     }
                     continue;
                 } else if (ch == '\\' && nextch == '\n') {
                     // continue to next line
-                    pos += 2;
+                    pos++; // to the '\n', as above
                     continue;
                 }
                 if (!std.ascii.isWhite(ch))
                     break;
             }
+            if (pos > json.length)
+                pos = cast(int)json.length; // moved past a comment that ends the text (#1419: error() crashed)
             return peek;
         }
 
@@ -2496,6 +2503,39 @@ final class Setting {
     assert(sdl["name"].str == "dlangui");
     assert(sdl.objectByPath("dependencies/arsd/version").str == "~>12.1");
     assert(sdl["configurations"][0]["targetType"].str == "library");
+}
+
+// comments and line continuations: at the end of the text, and right before the next character (#1419)
+@safe unittest {
+    import std.algorithm : canFind;
+    static string parse(string json) {
+        auto s = new Setting();
+        s.parseJSON(json);
+        return s.toJSON(false);
+    }
+    static string errorOf(string json) {
+        try {
+            parse(json);
+        } catch (Exception e)
+            return e.msg;
+        return null;
+    }
+    // a comment ends the text where a value is expected: an error (it crashed with a range error)
+    foreach (json; [`{"a": 1 //`, `{"a": 1 // x`, `[1, #`, "#", "//", "--", "/* x */", "{\"a\": \\\n"])
+        assert(errorOf(json).canFind("at end of file"), json);
+    // a comment that isn't closed is an error at its start
+    foreach (json; [`{"a": 1, /* x`, `{"a": 1 /* x *`, `{"a":1,/*"b":2}`, `[ 23,   /*`, `[ 23,   /*/`])
+        assert(errorOf(json).canFind("comment is not closed"), json);
+    assert(errorOf("{\n  /* x").canFind("(2:3)") && errorOf("/*").canFind("comment is not closed"));
+    foreach (json; [`{"a":1} // x`, `{"a":1}//`, `{"a":1} /* x */`, `{"a":1}/* x */`, `{"a":1} #`])
+        assert(parse(json) == `{"a":1}`, json);
+    // the character after the comment was skipped
+    assert(parse(`/* c */{"a":1}`) == `{"a":1}` && parse(`{/**/"a"/**/:/**/12/**/}`) == `{"a":12}`);
+    assert(parse(`[/*/ 1 */23]`) == parse("[23]") && parse("[\\\n23]") == parse("[23]"));
+    // SDL: a line end after the comment, a value after the line continuation
+    auto s = new Setting();
+    s.parseSDL("a \"1\" /* c */\nb \\\n\"2\"\nc \"3\" // end");
+    assert(s.getString("a") == "1" && s.getString("b") == "2" && s.getString("c") == "3");
 }
 
 // parse error positions; integers too big for long/ulong, many digits, big exponents (#929)
