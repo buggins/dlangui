@@ -1245,7 +1245,8 @@ class MainMenu : MenuWidgetBase {
         selectItem(-1);
         setHoverItem(-1);
         selectOnHover = false;
-        window.setFocus(_menuTogglePreviousFocus);
+        // (none if the previous focus was removed from the window)
+        window.setFocus(window.isChild(_menuTogglePreviousFocus) ? _menuTogglePreviousFocus : null);
     }
 
     /// activate or deactivate main menu, return true if it has been activated

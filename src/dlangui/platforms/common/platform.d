@@ -1438,10 +1438,13 @@ class Window : CustomEventTarget {
         return _focusedWidget;
     }
 
-    /// change focus to widget
+    /// Change focus to widget, null for none; returns the focused widget. A widget that isn't in the window doesn't get
+    /// the focus, which stays where it is (#1399).
     Widget setFocus(Widget newFocus, FocusReason reason = FocusReason.Unspecified) {
         if (!isChild(_focusedWidget))
             _focusedWidget = null;
+        if (newFocus !is null && !isChild(newFocus))
+            return _focusedWidget;
         Widget oldFocus = _focusedWidget;
         auto targetState = State.Focused;
         if(reason == FocusReason.TabFocus)
@@ -1450,28 +1453,66 @@ class Window : CustomEventTarget {
         if (oldFocus is newFocus)
             return oldFocus;
         if (oldFocus !is null)
-            oldFocus.resetState(targetState);
+            oldFocus.resetState(State.Focused | State.KeyboardFocused);
+        if (newFocus !is null && !isChild(newFocus)) {
+            // removed by a focus handler of the old focus, which may have moved the focus elsewhere
+            if (_focusedWidget !is oldFocus)
+                return _focusedWidget;
+            newFocus = null;
+        }
         // on the groups set with the old focus that are still in the window (#1381: a removed focused widget's groups
         // kept the flag); exactly those, also if one was moved to other parents meanwhile
         foreach (group; _windowFocusedGroups)
             if (isChild(group))
                 group.clearWindowFocusedFlag();
         _windowFocusedGroups = null;
-        if (newFocus is null || isChild(newFocus)) {
-            if (newFocus !is null) {
-                // when calling, setState(focused), window.focusedWidget is still previously focused widget
-                debug(DebugFocus) Log.d("new focus: ", newFocus.id);
-                newFocus.setState(targetState);
+        if (newFocus !is null) {
+            // when calling, setState(focused), window.focusedWidget is still previously focused widget
+            debug(DebugFocus) Log.d("new focus: ", newFocus.id);
+            Widget outerNewFocus = _newFocus; // set if a focus handler called setFocus()
+            _newFocus = newFocus;
+            newFocus.setState(targetState);
+            immutable bool removed = _newFocus is null || !isChild(newFocus);
+            _newFocus = outerNewFocus;
+            if (removed) {
+                // by its focus handler, which may have added it again or moved the focus elsewhere
+                if (_focusedWidget !is oldFocus)
+                    return _focusedWidget;
+                newFocus = null;
             }
-            _focusedWidget = newFocus;
-            if (_focusedWidget) {
-                _focusedWidget.focusGroupFocused(true);
-                _windowFocusedGroups = windowFocusedGroups(_focusedWidget);
-            }
-            // after focus change, ask for actions update automatically
-            //requestActionsUpdate();
         }
+        _focusedWidget = newFocus;
+        if (_focusedWidget) {
+            _focusedWidget.focusGroupFocused(true);
+            _windowFocusedGroups = windowFocusedGroups(_focusedWidget);
+        }
+        // after focus change, ask for actions update automatically
+        //requestActionsUpdate();
         return _focusedWidget;
+    }
+
+    /// the widget that is getting the focus, while its focus handlers run; null if it was removed by them
+    private Widget _newFocus;
+
+    /// Called by the parent of a widget before removing it: the widget may be added again, so it must not keep the
+    /// focus state of itself, of a child or of a focus group (#1399). Doesn't call focus handlers: they could change
+    /// the widgets in the middle of the removal.
+    package(dlangui) void beforeWidgetRemoved(Widget widget) {
+        Widget newFocus = _newFocus !is null && widget.isChild(_newFocus) ? _newFocus : null;
+        Widget focused = _focusedWidget !is null && widget.isChild(_focusedWidget) ? _focusedWidget : null;
+        foreach (group; _windowFocusedGroups)
+            if (focused !is null ? isChild(group) : widget.isChild(group))
+                group.clearWindowFocusedFlag();
+        // last: a list's selected item, e.g., calls its focus handlers, which may set the focus
+        if (newFocus !is null) {
+            _newFocus = null;
+            newFocus.dropFocusState();
+        }
+        if (focused !is null) {
+            _focusedWidget = null;
+            _windowFocusedGroups = null;
+            focused.dropFocusState();
+        }
     }
 
     protected Widget removeFocus() {
@@ -3240,4 +3281,195 @@ unittest {
     scope(exit) destroy(inner);
     window.setFocus(d);
     assert(!flag(groupC) && flag(groupD) && flag(root));
+}
+
+/// a widget that is removed from the window loses the focus first; setFocus() with a widget outside the window changes
+/// nothing (#1399)
+unittest {
+    import dlangui.widgets.layouts : VerticalLayout;
+    import dlangui.widgets.lists : ListWidget, WidgetListAdapter;
+    import dlangui.widgets.menu : MainMenu, MenuItem;
+    import dlangui.widgets.styles : useTestTheme;
+    static class TestWindow : Window {
+        override void show() {}
+        override @property dstring windowCaption() const { return null; }
+        override @property void windowCaption(dstring caption) {}
+        override @property void windowIcon(DrawBufRef icon) {}
+        override void invalidate() {}
+        override void close() {}
+    }
+    auto _ = useTestTheme();
+    auto window = new TestWindow();
+    scope(exit) destroy(window);
+    // root: panel (a), b
+    auto root = new VerticalLayout("root");
+    auto panel = new VerticalLayout("panel");
+    panel.focusGroup = true;
+    auto a = new Widget("a");
+    auto b = new Widget("b");
+    panel.addChild(a);
+    root.addChild(panel);
+    root.addChild(b);
+    window.mainWidget = root;
+    string calls;
+    a.focusChange = delegate(Widget w, bool focused) {
+        calls ~= focused ? "+" : "-";
+        return true;
+    };
+    enum FOCUS = State.Focused | State.KeyboardFocused | State.WindowFocused;
+    // the focused widget's panel removed, in all ways, and added again
+    foreach (i; 0 .. 4) {
+        calls = null;
+        window.setFocus(a, FocusReason.TabFocus);
+        assert((a.state & FOCUS) == FOCUS && (panel.state & FOCUS) == State.WindowFocused);
+        Widget removed = panel;
+        if (i == 0)
+            removed = root.removeChild(panel);
+        else if (i == 1)
+            removed = root.removeChild("panel");
+        else if (i == 2)
+            removed = root.removeChild(0);
+        else {
+            root.removeAllChildren(false);
+            root.addChild(b);
+        }
+        assert(removed is panel);
+        assert(calls == "+" && window.focusedWidget is null && !(a.state & FOCUS) && !(root.state & FOCUS));
+        root.insertChild(panel, 0);
+        assert(window.focusedWidget is null && !(a.state & FOCUS) && !(panel.state & FOCUS));
+    }
+    // moved within the window: not focused there
+    window.setFocus(a);
+    root.addChild(panel.removeChild(a));
+    assert(window.focusedWidget is null && !(a.state & FOCUS) && !(panel.state & FOCUS));
+    panel.addChild(root.removeChild(a));
+    // another widget's focus stays
+    window.setFocus(b);
+    root.removeChild(panel);
+    assert(window.focusedWidget is b && (b.state & State.Focused) && (root.state & State.WindowFocused));
+    root.insertChild(panel, 0);
+    // the focused widget destroyed without removing it first, then its group removed
+    auto c = new Widget("c");
+    auto group = new VerticalLayout("group");
+    group.focusGroup = true;
+    group.addChild(c);
+    root.addChild(group);
+    window.setFocus(c);
+    group.removeAllChildren();
+    assert(group.state & State.WindowFocused);
+    assert(window.focusedWidget is null);
+    root.removeChild(group);
+    root.addChild(group);
+    assert(!(group.state & FOCUS));
+    // a focus handler that removes the widget itself, or the widget that gets the focus
+    bool removeSelf = true;
+    a.focusChange = delegate(Widget w, bool focused) {
+        if (!focused && removeSelf)
+            panel.removeChild(a);
+        else if (!focused)
+            root.removeChild(b);
+        return true;
+    };
+    window.setFocus(a);
+    assert(window.setFocus(b) is b && panel.childCount == 0 && !(a.state & FOCUS) && (root.state & State.WindowFocused));
+    removeSelf = false;
+    panel.addChild(a);
+    window.setFocus(a);
+    assert(window.setFocus(b) is null && window.focusedWidget is null && !(a.state & FOCUS) && !(b.state & FOCUS));
+    a.focusChange.clear();
+    root.addChild(b);
+    // ... or the widget itself when it gets the focus
+    b.focusChange = delegate(Widget w, bool focused) {
+        if (focused)
+            root.removeChild(b);
+        return true;
+    };
+    window.setFocus(a);
+    assert(window.setFocus(b, FocusReason.TabFocus) is null && !(a.state & FOCUS) && !(b.state & FOCUS));
+    root.addChild(b);
+    assert(window.focusedWidget is null && !(root.state & FOCUS));
+    // ... and adds it again
+    bool focusAgain;
+    b.focusChange = delegate(Widget w, bool focused) {
+        if (focused) {
+            b.focusChange.clear();
+            panel.addChild(root.removeChild(b));
+            if (focusAgain)
+                window.setFocus(b);
+        }
+        return true;
+    };
+    auto onFocus = b.focusChange;
+    window.setFocus(a);
+    assert(window.setFocus(b) is null && b.parent is panel && !(b.state & FOCUS) && !(panel.state & FOCUS));
+    root.addChild(panel.removeChild(b));
+    focusAgain = true;
+    b.focusChange = onFocus;
+    window.setFocus(a);
+    assert(window.setFocus(b) is b && (b.state & State.Focused) && (panel.state & State.WindowFocused));
+    root.addChild(panel.removeChild(b));
+    b.focusChange.clear();
+    // a handler of the old focus that removes the new one and focuses another widget
+    auto e = new Widget("e");
+    root.addChild(e);
+    window.setFocus(a);
+    a.focusChange = delegate(Widget w, bool focused) {
+        a.focusChange.clear();
+        root.removeChild(b);
+        window.setFocus(e);
+        return true;
+    };
+    assert(window.setFocus(b) is e && window.focusedWidget is e && !(a.state & FOCUS) && !(b.state & FOCUS));
+    assert((e.state & State.Focused) && (root.state & State.WindowFocused));
+    root.addChild(b);
+    // a list's selected item doesn't keep the focused look
+    auto list = new ListWidget("list");
+    auto items = new WidgetListAdapter();
+    items.add(new Widget());
+    list.ownAdapter = items;
+    list.selectItem(0);
+    root.addChild(list);
+    window.setFocus(list);
+    assert(items.itemState(0) & State.Focused);
+    root.removeChild(list);
+    assert(!(items.itemState(0) & State.Focused));
+    root.addChild(list);
+    // ... also if the item's focus handler moves the focus
+    window.setFocus(list);
+    items.itemWidget(0).focusChange = delegate(Widget w, bool focused) {
+        window.setFocus(e);
+        return true;
+    };
+    root.removeChild(list);
+    items.itemWidget(0).focusChange.clear();
+    assert(window.focusedWidget is e && (e.state & State.Focused) && (root.state & State.WindowFocused));
+    root.addChild(list);
+    // the state that is the parent's
+    b.setState(State.Parent);
+    window.setFocus(b);
+    assert((root.state & FOCUS) == (State.Focused | State.WindowFocused));
+    root.removeChild(b);
+    assert(!(root.state & FOCUS) && window.focusedWidget is null);
+    b.resetState(State.Parent);
+    root.addChild(b);
+    // a widget outside the window
+    window.setFocus(a, FocusReason.TabFocus);
+    root.removeChild(b);
+    assert(window.setFocus(b) is a && window.focusedWidget is a && (a.state & FOCUS) == FOCUS);
+    assert((panel.state & State.WindowFocused) && !(b.state & FOCUS));
+    root.addChild(b);
+    // the keyboard focus is lost with the focus, however the next widget gets it
+    assert(window.setFocus(b) is b && !(a.state & FOCUS));
+    // deactivating the main menu when the widget that had the focus before isn't in the window
+    auto menu = new MainMenu(new MenuItem());
+    root.addChild(menu);
+    window.setFocus(menu);
+    root.removeChild(b);
+    menu.deactivate(true);
+    assert(window.focusedWidget is null && !(menu.state & State.Focused));
+    root.addChild(b);
+    window.setFocus(b);
+    window.setFocus(menu);
+    menu.deactivate(true);
+    assert(window.focusedWidget is b && !(menu.state & State.Focused));
 }
