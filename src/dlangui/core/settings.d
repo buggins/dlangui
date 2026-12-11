@@ -1770,6 +1770,13 @@ final class Setting {
                 context = "at end of file";
             throw new Exception("JSON parsing error in (" ~ to!string(line) ~ ":" ~ to!string(col) ~ ") " ~ context ~ ": " ~ msg);
         }
+        /// error if there is anything but spaces and comments up to the end of the text (#1420: it was ignored, and
+        /// lost when the settings were saved)
+        void expectEnd() {
+            skipSpaces();
+            if (pos < json.length)
+                error("unexpected text after the end of the value");
+        }
         static bool isAlpha(char ch) {
             static import std.ascii;
             return std.ascii.isAlpha(ch) || ch == '_';
@@ -2076,6 +2083,7 @@ final class Setting {
         JsonParser parser;
         parser.initialize(convertEols(s), false);
         parseJSON(parser);
+        parser.expectEnd();
     }
 
     /// SDL identifiers to be converted to JSON array (name should be changed, with 's' suffix)
@@ -2386,6 +2394,7 @@ final class Setting {
         JsonParser parser;
         parser.initialize(convertEols(s), true);
         parseSDL(parser);
+        parser.expectEnd(); // it stops at a NUL character, too
     }
 
     /// convert CR LF, LF CR, LF, CR to '\n' eol format
@@ -2527,6 +2536,30 @@ final class Setting {
     assert(isClose(s["exp"].floating, 1.5e-300, 1e-15) && s["e"].floating == 2000);
     // out of the double range: an error (one compiler's to!double throws, another returns infinity)
     assert(errorOf(`{"a": 1e400}`).canFind("number out of range"));
+}
+
+// text after the end of the value: an error (#1420)
+@safe unittest {
+    import std.algorithm : canFind;
+    static string errorOf(string text, bool sdl = false) {
+        auto s = new Setting();
+        try {
+            if (sdl)
+                s.parseSDL(text);
+            else
+                s.parseJSON(text);
+        } catch (Exception e)
+            return e.msg;
+        return null;
+    }
+    foreach (json; [`{"a": {"x": 1}}, "b": {"y": 2}}`, `{"a": 1}}`, `{"a": 1} {"b": 2}`, "[1] 2", `"a" "b"`, "1 2", "null x",
+            "{}\0"])
+        assert(errorOf(json).canFind("unexpected text after the end of the value"), json);
+    foreach (json; ["{\"a\": 1}\r\n\t ", "{} // c\n", "{} /* c */ \n# c\n", "[1]", " 1 ", "null"])
+        assert(errorOf(json) is null, json);
+    assert(errorOf("a \"1\"\n\0b \"2\"\n", true).canFind("unexpected text after the end of the value"));
+    assert(errorOf("a \"1\"\n} b \"2\"\n", true).canFind("unexpected }"));
+    assert(errorOf("a \"1\"\nb {\n c \"2\"\n}\n// c\n", true) is null);
 }
 
 // SettingsFile: save and load through a file
