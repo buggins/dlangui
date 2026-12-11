@@ -265,6 +265,45 @@ class SettingsFile {
     }
 }
 
+/// The text of a settings file in UTF-8: UTF-16 and UTF-32 are detected by their byte order marks (#1415; the mark
+/// stays in the text), anything else must be UTF-8. Throws if the text isn't valid: with replacement characters, as
+/// LineStream reads it, a damaged file would be loaded and then saved.
+private string settingsText(const(ubyte)[] data) @safe {
+    import std.algorithm : startsWith;
+    import std.utf : validate;
+    static immutable ubyte[] utf32be = [0x00, 0x00, 0xFE, 0xFF];
+    static immutable ubyte[] utf32le = [0xFF, 0xFE, 0x00, 0x00];
+    static immutable ubyte[] utf16be = [0xFE, 0xFF];
+    static immutable ubyte[] utf16le = [0xFF, 0xFE];
+    if (data.startsWith(utf32be))
+        return decodeSettingsText!dchar(data, true);
+    if (data.startsWith(utf32le)) // before UTF-16, whose mark it starts with; U+0000 can't start UTF-16 settings
+        return decodeSettingsText!dchar(data, false);
+    if (data.startsWith(utf16be))
+        return decodeSettingsText!wchar(data, true);
+    if (data.startsWith(utf16le))
+        return decodeSettingsText!wchar(data, false);
+    string res = (cast(const(char)[])data).idup;
+    validate(res);
+    return res;
+}
+
+/// UTF-16 (C = wchar) or UTF-32 (C = dchar) bytes to UTF-8; throws if they aren't valid
+private string decodeSettingsText(C)(const(ubyte)[] data, bool bigEndian) @safe {
+    import std.exception : enforce;
+    import std.utf : toUTF8, validate;
+    enforce(data.length % C.sizeof == 0, "incomplete character at the end of the file");
+    auto chars = new C[data.length / C.sizeof];
+    foreach (i, ref ch; chars) {
+        uint code = 0;
+        foreach (k; 0 .. C.sizeof)
+            code |= uint(data[i * C.sizeof + k]) << (8 * (bigEndian ? C.sizeof - 1 - k : k));
+        ch = cast(C)code;
+    }
+    validate(chars); // toUTF8() would replace invalid characters
+    return toUTF8(chars);
+}
+
 /// setting object
 final class Setting {
 @safe:
@@ -2372,12 +2411,13 @@ final class Setting {
     }
 
     /// load from file; autodetect SDL format using ".sdl" and ".SDL" extension mask; returns true if loaded successfully.
-    /// A UTF-8 byte order mark at the start of the file is skipped (#1397: editors on Windows write one, and the parser
-    /// rejected it, so the file was replaced by defaults when the application saved its settings).
+    /// The file is UTF-8, or UTF-16 or UTF-32 with a byte order mark (#1415). A byte order mark is skipped (#1397:
+    /// editors on Windows write one, and the parser rejected it, so the file was replaced by defaults when the
+    /// application saved its settings). save() always writes UTF-8.
     bool load(string filename) {
         try {
             import std.algorithm : endsWith, skipOver;
-            string s = readText(filename);
+            string s = settingsText(cast(const(ubyte)[])read(filename));
             s.skipOver("\uFEFF");
             if (filename.endsWith(".sdl") || filename.endsWith(".SDL"))
                 parseSDL(s);
@@ -2595,4 +2635,43 @@ unittest {
     assert(g.load() && g.setting.getString("name") == "test");
     write(fn, "\uFEFF\uFEFF{\"a\": 1}"); // only one mark is skipped: a second one is a parse error, as before
     assert(!(new SettingsFile(fn)).load());
+}
+
+// SettingsFile: UTF-16 and UTF-32 files with a byte order mark (#1415)
+unittest {
+    import std.file : tempDir, remove, exists, write, readText;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.utf : toUTF16, toUTF32;
+    string fn = buildPath(tempDir, "dlangui_settings_utf_unittest" ~ to!string(thisProcessID) ~ ".json");
+    scope(exit) if (exists(fn)) remove(fn);
+    static ubyte[] bytes(C)(const(C)[] text, bool bigEndian) {
+        ubyte[] res;
+        foreach (ch; text)
+            foreach (k; 0 .. C.sizeof)
+                res ~= cast(ubyte)(uint(ch) >> (8 * (bigEndian ? C.sizeof - 1 - k : k)));
+        return res;
+    }
+    // 2-, 3- and 4-byte UTF-8 characters (the last one is a surrogate pair in UTF-16), and a mark inside the value
+    immutable string value = "\u00C4\u20AC\U0001F600\uFEFFx";
+    immutable string text = "\uFEFF{\r\n\"a\": \"" ~ value ~ "\"}\r\n";
+    foreach (bigEndian; [false, true]) {
+        foreach (data; [bytes(toUTF16(text), bigEndian), bytes(toUTF32(text), bigEndian)]) {
+            write(fn, data);
+            auto f = new SettingsFile(fn);
+            assert(f.loaded && f.setting.getString("a") == value);
+            // saved as UTF-8 without a mark
+            assert(f.save() && readText(fn)[0] == '{');
+            assert((new SettingsFile(fn)).setting.getString("a") == value);
+        }
+    }
+    // invalid text is an error, not loaded with replacement characters: an incomplete character at the end, a lone
+    // surrogate, a code point out of range, UTF-8
+    foreach (bad; [bytes("\uFEFF{\"a\": 1}"w, false) ~ ubyte(0x20), bytes("\uFEFF{\"a\": 1}"d, true)[0 .. $ - 1],
+            bytes("\uFEFF{\"a\": \""w, false) ~ cast(ubyte[])[0x3D, 0xD8] ~ bytes("\"}"w, false),
+            bytes("\uFEFF{\"a\": \""d, false) ~ cast(ubyte[])[0, 0, 0x11, 0] ~ bytes("\"}"d, false),
+            bytes("{\"a\": \"", false) ~ ubyte(0xC4) ~ bytes("\"}", false)]) {
+        write(fn, bad);
+        assert(!(new SettingsFile(fn)).loaded);
+    }
 }
