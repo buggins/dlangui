@@ -63,6 +63,8 @@ class SettingsFile {
     protected string _filename;
     protected SysTime _lastModificationTime;
     protected bool _loaded;
+    /// the file that the last load() couldn't read or parse: save() backs it up before replacing it (#1414)
+    private string _failedFilename;
     protected SettingsFileFormat _format = SettingsFileFormat.JSON;
 
     @property Setting setting() { return _setting; }
@@ -130,22 +132,26 @@ class SettingsFile {
         }
     }
 
-    /// load settings from file
+    /// load settings from file; a file that exists but can't be loaded is backed up by the next save() to it
     bool load(string filename = null) {
         if (filename !is null)
             _filename = filename;
         assert(_filename !is null);
+        _failedFilename = null;
         if (updateModificationTime()) {
             bool res = _setting.load(_filename);
             if (res)
                 _loaded = true;
+            else
+                _failedFilename = _filename;
             afterLoad();
             return res;
         }
         return false;
     }
 
-    /// save settings to file
+    /// save settings to file; a file that load() couldn't load is first copied to <name>.bak (.bak1, ... if that is
+    /// taken), and is left alone if it can't be copied (#1414: one typo in it lost all settings)
     bool save(string filename = null, bool pretty = true) {
         if (filename !is null)
             _filename = filename;
@@ -161,10 +167,77 @@ class SettingsFile {
             Log.d("", dir, " is file");
             return false;
         }
+        if (_failedFilename !is null && _failedFilename == _filename) {
+            if (!backupFile(_filename))
+                return false;
+            _failedFilename = null;
+        }
         bool res = _setting.save(_filename, pretty);
         res = updateModificationTime() || res;
         afterSave();
         return res;
+    }
+
+    /// copy the file to <name>.bak, or <name>.bak1, ... if that exists with another content; returns false if it
+    /// can't be copied (a missing or empty file needs no copy)
+    private static bool backupFile(string filename) {
+        try {
+            if (!filename.exists || getSize(filename) == 0)
+                return true;
+            const data = cast(const(ubyte)[])read(filename);
+            string backup = filename ~ ".bak";
+            for (int i = 1; backup.exists; i++) {
+                if (hasContent(backup, data))
+                    return true; // e.g. the same broken file again, restored from this backup
+                backup = filename ~ ".bak" ~ to!string(i);
+            }
+            writeBackup(backup, data, filename);
+            Log.w("The settings file ", filename, " could not be loaded and is replaced; its copy is ", backup);
+            return true;
+        } catch (Exception e) {
+            Log.e("The settings file ", filename, " could not be loaded, and is not replaced, as it can't be copied: ",
+                e.msg);
+            return false;
+        }
+    }
+
+    /// true if the file can be read and has this content
+    private static bool hasContent(string filename, const(ubyte)[] data) {
+        try {
+            return filename.isFile && cast(const(ubyte)[])read(filename) == data;
+        } catch (Exception e) {
+            return false; // e.g. a backup made by another user: it is kept, and another name is used
+        }
+    }
+
+    /// write a new backup of the file `original`, whose content is `data`
+    private static void writeBackup(string backup, const(ubyte)[] data, string original) {
+        version (Posix) {
+            import core.sys.posix.fcntl : open, O_CREAT, O_EXCL, O_WRONLY;
+            import core.sys.posix.unistd : close;
+            import std.conv : octal;
+            import std.exception : errnoEnforce;
+            import std.string : toStringz;
+            // readable only by its owner from the start: the settings may be private
+            int fd = open(backup.toStringz, O_CREAT | O_EXCL | O_WRONLY, octal!600);
+            errnoEnforce(fd >= 0, "cannot create " ~ backup);
+            close(fd);
+        }
+        scope(failure) {
+            try {
+                remove(backup);
+            } catch (Exception e) {
+                // an incomplete backup is left
+            }
+        }
+        write(backup, data);
+        version (Posix) {
+            try {
+                setAttributes(backup, getAttributes(original));
+            } catch (Exception e) {
+                // not every file system has permissions; the copy is complete
+            }
+        }
     }
 
     /// override to add default values if missing
@@ -2430,6 +2503,80 @@ unittest {
     assert(g.load() && g.loaded);
     assert(g.setting.getString("name") == "test" && g.setting.getInteger("count") == 3);
     assert(!(new SettingsFile(fn ~ ".does-not-exist")).load());
+}
+
+// SettingsFile: a file that can't be loaded is copied to a backup before save() replaces it (#1414)
+unittest {
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists, write, readText, dirEntries, SpanMode;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.range : walkLength;
+    string dir = buildPath(tempDir, "dlangui_settings_backup_unittest" ~ to!string(thisProcessID));
+    mkdirRecurse(dir);
+    scope(exit) rmdirRecurse(dir);
+    size_t files() { return dirEntries(dir, SpanMode.shallow).walkLength; }
+    string fn = buildPath(dir, "test.json");
+    SettingsFile failed(string content) { // loads a file with a broken content
+        write(fn, content);
+        auto f = new SettingsFile(fn);
+        assert(!f.loaded);
+        f.setting.parseJSON(`{"name": "default"}`);
+        return f;
+    }
+
+    // the first save backs up, later ones don't
+    auto f = failed(`{"name": "first"`);
+    assert(files == 1); // loading alone makes no copy
+    assert(f.save());
+    assert(readText(fn ~ ".bak") == `{"name": "first"` && files == 2);
+    assert(f.save() && files == 2);
+    auto g = new SettingsFile(fn);
+    assert(g.loaded && g.setting.getString("name") == "default");
+    assert(g.save() && files == 2); // a loaded file needs no backup
+
+    // an older backup is kept; a file that was already backed up isn't copied again
+    assert(failed(`{"name": "second"`).save());
+    assert(readText(fn ~ ".bak") == `{"name": "first"` && readText(fn ~ ".bak1") == `{"name": "second"`);
+    assert(failed(`{"name": "first"`).save() && files == 3);
+    assert(failed(`{"name": "second"`).save() && files == 3);
+
+    // no backup: the user repaired the file and it was loaded again; saved to another file; an empty file
+    f = failed(`{"name": "third"`);
+    write(fn, `{"name": "third"}`);
+    assert(f.load() && f.save() && files == 3);
+    f = failed(`{"name": "fourth"`);
+    string other = buildPath(dir, "other.json");
+    assert(f.save(other) && files == 4 && readText(fn) == `{"name": "fourth"`);
+    assert(f.save(fn) && files == 5 && readText(fn ~ ".bak2") == `{"name": "fourth"`); // back to the broken file
+    assert(failed("").save() && files == 5);
+
+    // an older backup that can't be read is kept
+    version (Posix) {
+        import std.file : getAttributes, setAttributes;
+        import std.conv : octal;
+        fn = buildPath(dir, "unreadable.json");
+        write(fn ~ ".bak", "x");
+        setAttributes(fn ~ ".bak", 0);
+        assert(failed(`{"name": "fifth"`).save() && readText(fn ~ ".bak1") == `{"name": "fifth"`);
+        assert((getAttributes(fn ~ ".bak") & octal!777) == 0);
+    }
+
+    // a file that can't be copied (here: the name of the backup is too long) isn't replaced
+    version (Posix) {
+        import std.array : replicate;
+        fn = buildPath(dir, "x".replicate(250) ~ ".json"); // 255 bytes, the limit
+        f = failed(`{"name": "long"`);
+        assert(!f.save() && readText(fn) == `{"name": "long"`);
+        write(fn, `{"name": "long"}`);
+        assert(f.load() && f.save()); // such a file can be saved
+        // the backup has the file's permissions, e.g. only the owner can read it
+        foreach (i, mode; [octal!600, octal!640]) {
+            fn = buildPath(dir, "private" ~ to!string(i) ~ ".json");
+            f = failed(`{"password": "x"`);
+            setAttributes(fn, mode);
+            assert(f.save() && (getAttributes(fn ~ ".bak") & octal!777) == mode);
+        }
+    }
 }
 
 // SettingsFile: a UTF-8 byte order mark at the start of a JSON or SDL file is skipped; elsewhere it is kept (#1397)
