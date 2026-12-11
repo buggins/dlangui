@@ -2298,11 +2298,14 @@ final class Setting {
         return res.dup;
     }
 
-    /// load from file; autodetect SDL format using ".sdl" and ".SDL" extension mask; returns true if loaded successfully
+    /// load from file; autodetect SDL format using ".sdl" and ".SDL" extension mask; returns true if loaded successfully.
+    /// A UTF-8 byte order mark at the start of the file is skipped (#1397: editors on Windows write one, and the parser
+    /// rejected it, so the file was replaced by defaults when the application saved its settings).
     bool load(string filename) {
         try {
-            import std.algorithm : endsWith;
+            import std.algorithm : endsWith, skipOver;
             string s = readText(filename);
+            s.skipOver("\uFEFF");
             if (filename.endsWith(".sdl") || filename.endsWith(".SDL"))
                 parseSDL(s);
             else
@@ -2310,7 +2313,7 @@ final class Setting {
             return true;
         } catch (Exception e) {
             // Failed
-            logError("exception while parsing json: ", e);
+            logError("cannot load settings file " ~ filename ~ ": ", e);
             return false;
         }
     }
@@ -2427,4 +2430,22 @@ unittest {
     assert(g.load() && g.loaded);
     assert(g.setting.getString("name") == "test" && g.setting.getInteger("count") == 3);
     assert(!(new SettingsFile(fn ~ ".does-not-exist")).load());
+}
+
+// SettingsFile: a UTF-8 byte order mark at the start of a JSON or SDL file is skipped; elsewhere it is kept (#1397)
+unittest {
+    import std.file : tempDir, remove, exists, write;
+    import std.path : buildPath;
+    string fn = buildPath(tempDir, "dlangui_settings_bom_unittest.json");
+    string sdl = buildPath(tempDir, "dlangui_settings_bom_unittest.sdl");
+    scope(exit) foreach (name; [fn, sdl]) if (exists(name)) remove(name);
+    write(fn, "\uFEFF{\"a\": 1, \"b\": \"\uFEFFx\"}");
+    auto f = new SettingsFile(fn);
+    assert(f.load() && f.loaded);
+    assert(f.setting.getInteger("a") == 1 && f.setting.getString("b") == "\uFEFFx");
+    write(sdl, "\uFEFFname \"test\"\n");
+    auto g = new SettingsFile(sdl);
+    assert(g.load() && g.setting.getString("name") == "test");
+    write(fn, "\uFEFF\uFEFF{\"a\": 1}"); // only one mark is skipped: a second one is a parse error, as before
+    assert(!(new SettingsFile(fn)).load());
 }
