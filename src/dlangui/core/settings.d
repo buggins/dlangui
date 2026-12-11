@@ -151,7 +151,8 @@ class SettingsFile {
     }
 
     /// save settings to file; a file that load() couldn't load is first copied to <name>.bak (.bak1, ... if that is
-    /// taken), and is left alone if it can't be copied (#1414: one typo in it lost all settings)
+    /// taken), and is left alone if it can't be copied (#1414: one typo in it lost all settings); returns false if the
+    /// file wasn't written
     bool save(string filename = null, bool pretty = true) {
         if (filename !is null)
             _filename = filename;
@@ -173,7 +174,7 @@ class SettingsFile {
             _failedFilename = null;
         }
         bool res = _setting.save(_filename, pretty);
-        res = updateModificationTime() || res;
+        updateModificationTime();
         afterSave();
         return res;
     }
@@ -2543,6 +2544,34 @@ unittest {
     assert(g.load() && g.loaded);
     assert(g.setting.getString("name") == "test" && g.setting.getInteger("count") == 3);
     assert(!(new SettingsFile(fn ~ ".does-not-exist")).load());
+}
+
+// SettingsFile: save() returns false if an existing file can't be written (#1418)
+unittest {
+    import std.file : tempDir, remove, write, readText, getAttributes, setAttributes;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    version (Posix) {
+        import core.sys.posix.unistd : geteuid;
+        if (geteuid() == 0)
+            return; // root can write to a read-only file
+    }
+    string fn = buildPath(tempDir, "dlangui_settings_readonly_unittest" ~ to!string(thisProcessID) ~ ".json");
+    write(fn, `{"a": 1}`);
+    immutable uint attributes = getAttributes(fn);
+    scope(exit) {
+        setAttributes(fn, attributes);
+        remove(fn);
+    }
+    version (Windows)
+        setAttributes(fn, attributes | 1); // FILE_ATTRIBUTE_READONLY
+    else
+        setAttributes(fn, attributes & ~0x92); // octal 222
+    auto f = new SettingsFile(fn);
+    f.setting.setInteger("a", 2);
+    assert(f.loaded && !f.save() && readText(fn) == `{"a": 1}`);
+    setAttributes(fn, attributes);
+    assert(f.save() && (new SettingsFile(fn)).setting.getInteger("a") == 2);
 }
 
 // SettingsFile: a file that can't be loaded is copied to a backup before save() replaces it (#1414)
