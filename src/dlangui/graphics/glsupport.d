@@ -771,6 +771,35 @@ void deletePendingGLObjects() {
 
 /// destroys the OpenGL support helper and its shader programs (call with the GL context current); initGLSupport()
 /// creates it again (#1265)
+/// true if a space separated list of extension names (glXQueryExtensionsString, wglGetExtensionsStringEXT) has
+/// the name; whole names only: "WGL_EXT_swap_control" isn't found in a list with only "WGL_EXT_swap_control_tear"
+bool hasExtensionName(const(char)[] extensions, const(char)[] name) @safe pure nothrow @nogc {
+    if (!name.length)
+        return false;
+    size_t start = 0;
+    foreach (i; 0 .. extensions.length + 1) {
+        if (i == extensions.length || extensions[i] == ' ') {
+            if (extensions[start .. i] == name)
+                return true;
+            start = i + 1;
+        }
+    }
+    return false;
+}
+
+unittest {
+    enum list = "GLX_ARB_create_context GLX_EXT_swap_control_tear GLX_MESA_swap_control ";
+    assert(hasExtensionName(list, "GLX_ARB_create_context"));
+    assert(hasExtensionName(list, "GLX_EXT_swap_control_tear"));
+    assert(hasExtensionName(list, "GLX_MESA_swap_control"));
+    // only a longer name, or a part of one
+    assert(!hasExtensionName(list, "GLX_EXT_swap_control"));
+    assert(!hasExtensionName(list, "swap_control_tear"));
+    assert(!hasExtensionName(list, ""));
+    assert(!hasExtensionName(null, "GLX_MESA_swap_control"));
+    assert(hasExtensionName("WGL_EXT_swap_control", "WGL_EXT_swap_control"));
+}
+
 void uninitGLSupport() {
     if (_glSupport) {
         destroy(_glSupport);
