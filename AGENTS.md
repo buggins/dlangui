@@ -16,7 +16,7 @@ DlangUI is a cross-platform GUI library for the D programming language.
 - The DUB package `dlangui` was owned by **Grim Maple** (`GrimMaple`); since 2026-11-24 the owner has access again and the GitHub webhook is configured: pushed tags reach code.dlang.org automatically (then listed up to 0.21.1; check with `curl -s https://code.dlang.org/api/packages/dlangui/latest`).
 - GitHub collaborators: `and3md`, `GrimMaple`, `shiche`.
 - License: Boost 1.0 (`LICENSE.txt`). Default theme icons have their own license (`LICENSE_default_theme_icons.txt`).
-- Current version: **v0.29.0** (tagged 2026-12-07 on 7ebdbd49, annotated tag, release issue #1382, PR #1383; v0.28.0 on a3a9d635 (annotated tag, release issue #1367, PR #1368); v0.27.0 on 7bc4a389 (annotated tag, release issue #1358, PR #1359); v0.26.0 on ad6bb572 (annotated tag, release issue #1328, PR #1329); v0.25.1 on 998b24cf (annotated tag, release issue #1297, PR #1298); v0.25.0 on c6423887; v0.24.0 on 994713a3; v0.23.0 on 09111f47; v0.22.0 on d0195a31; v0.21.1 on ec6ccc27; v0.21.0 on d88b9d71; v0.20.0 on 9a5ce859; v0.19.0 on 3164e4f2; v0.18.0 on 3e535fd3; v0.17.1 on 82524e8f; v0.17.0 on bb9bd515; v0.16.1 on 26460bf2; v0.16.0 on 320c3092; v0.15.0 on 67b9ea5d; v0.14.0 on 41b0cc68; v0.13.1 on 3eb2a958; v0.13.0 on 72f9e955; v0.12.1 on 4b3f9330; v0.12.0 on 6055445c, v0.11.3 on 6c4d801c, v0.11.2 on c8e72402, v0.11.1 on 78ebe5cb, v0.11.0 on d80a2043). code.dlang.org needs ~3-40 min to list a new tag (v0.23.0: ~6 min; v0.25.0, v0.25.1, v0.26.0: ~4 min; v0.27.0, v0.28.0: ~3 min; v0.29.0: ~4 min). GitHub release notes start with a `## DlangUI vX.Y.Z` heading (the release issue holds the same notes). `views/DLANGUI_VERSION` must be updated by hand before tagging.
+- Current version: **v0.30.1** (tagged 2026-12-12 on 921d7c88, annotated tag, release issue #1438, PR #1439; v0.30.0 on 0a050c9f (release issue #1431, PR #1432); v0.29.2 on 18aee9a6 (#1411, PR #1412); v0.29.1 on 892365b6 (#1404, PR #1405); v0.29.0 on 7ebdbd49 (annotated tag, release issue #1382, PR #1383); v0.28.0 on a3a9d635 (annotated tag, release issue #1367, PR #1368); v0.27.0 on 7bc4a389 (annotated tag, release issue #1358, PR #1359); v0.26.0 on ad6bb572 (annotated tag, release issue #1328, PR #1329); v0.25.1 on 998b24cf (annotated tag, release issue #1297, PR #1298); v0.25.0 on c6423887; v0.24.0 on 994713a3; v0.23.0 on 09111f47; v0.22.0 on d0195a31; v0.21.1 on ec6ccc27; v0.21.0 on d88b9d71; v0.20.0 on 9a5ce859; v0.19.0 on 3164e4f2; v0.18.0 on 3e535fd3; v0.17.1 on 82524e8f; v0.17.0 on bb9bd515; v0.16.1 on 26460bf2; v0.16.0 on 320c3092; v0.15.0 on 67b9ea5d; v0.14.0 on 41b0cc68; v0.13.1 on 3eb2a958; v0.13.0 on 72f9e955; v0.12.1 on 4b3f9330; v0.12.0 on 6055445c, v0.11.3 on 6c4d801c, v0.11.2 on c8e72402, v0.11.1 on 78ebe5cb, v0.11.0 on d80a2043). code.dlang.org needs ~3-40 min to list a new tag (v0.23.0: ~6 min; v0.25.0, v0.25.1, v0.26.0: ~4 min; v0.27.0, v0.28.0: ~3 min; v0.29.0: ~4 min; v0.30.1: ~5.5 min). GitHub release notes start with a `## DlangUI vX.Y.Z` heading (the release issue holds the same notes). `views/DLANGUI_VERSION` must be updated by hand before tagging.
 - Design is mostly inspired by the Android UI API: two-phase layout (measure, then layout), styles and themes,
   nine-patch images, XML state drawables, `layoutWidth`/`layoutHeight` set to `FILL_PARENT`/`WRAP_CONTENT`, and `layoutWeight`.
 - The library started as a D port, with heavy refactoring, of the C++ OpenGL UI framework from the Cool Reader project.
@@ -178,6 +178,11 @@ There are no GUI or integration tests. Testing tips:
     Test with a hook that logs "TEST: <action> returned" and sample the WM truth 1.2 s after each such log line
     (fixed-time sampling drifted and gave false alarms). Simulate WMs that ignore REMOVE HIDDEN (mutter, KWin) by
     commenting out that message temporarily. Open X11 follow-ups: #1203-#1207 (twm/ICCCM-only: #1207).
+    Window names: the X11 backend's `WM_NAME` has type UTF8_STRING, which `XFetchName` doesn't return; a script
+    that lists windows on :99 reads `_NET_WM_NAME` (or `WM_NAME` with any type). Posted XTest input (`XTestFakeKeyEvent`, `XTestFakeMotionEvent`) acts like the
+    user's and moves only the :99 pointer. Iconify with `XIconifyWindow`, restore with a `_NET_ACTIVE_WINDOW` client
+    message to the root window (openbox). Timing races (#1410, a lost first key not reproduced in ~130 tries): try a
+    small SDL-only C program (`libsdl2-dev`) first, then a small dlangui app, then DlangIDE, and vary the gaps.
   - Runtime DPI changes (#1162, #1163, PR #1183): `Platform.setSystemScreenDpi()` reloads the theme and lays out on a
     change. X11 watches RESOURCE_MANAGER on screen 0's root (applied in the outermost `pumpEvents()`), resizes normal
     windows by the ratio. Win32 is per-monitor v2 aware: `WM_GETDPISCALEDSIZE` answers the size (requested size in
@@ -208,6 +213,10 @@ There are no GUI or integration tests. Testing tips:
   (e.g. `ed.dispatchAction(ACTION_EDITOR_REPLACE)` after `window.show()`, never committed).
 - If gdc is installed besides ldc2/dmd, dub may pick it (seen for `dub test`, example builds and `dub run dscanner`)
   and fail: pass `--compiler=ldc2` (or `dmd`) to every dub command.
+- dub keeps one cached build per configuration and copies it to the target path with its original time: after
+  `dub build -c console`, `bin/<app>` is the console build (DlangIDE's then waits for a terminal on Xvfb, logs to
+  `ui.log`, shows no window), and `dub build` copies the GUI build back with an older time. Rebuild the configuration
+  under test right before a GUI check; the file time doesn't tell which build it is.
 - Fonts without installing them on Linux: a private fontconfig config via `FONTCONFIG_FILE`, which includes
   `/etc/fonts/fonts.conf` and adds `<dir>` entries with downloaded fonts. Distributions ship Noto CJK as .ttc
   collections (NotoSansCJK-Regular.ttc, face 0 = JP); test with those, not with single .otf files.
@@ -530,6 +539,19 @@ Widget catalog, by module:
   Apps can request software rendering with `setOpenglEnabled(false)` before creating the first window; all backends
   honor it (Win32 #866, SDL/X11 #874). Subpixel text needs it (#833). example1: `--no-opengl`, and View menu items
   Screen DPI, Font Gamma, Subpixel Rendering (#860, #872) for testing rendering.
+- Vsync (#1434, #1435, v0.30.1; DlangIDE #433): top-level OpenGL windows ask for adaptive vsync (-1), else 1. SDL:
+  `SDL_GL_SetSwapInterval` after creating each window's context. X11: `glXSwapIntervalEXT` for the window, else
+  `glXSwapIntervalMESA`/`glXSwapIntervalSGI`, chosen by the extension list (`hasExtensionName()` in glsupport.d:
+  `glXGetProcAddress` returns pointers for unknown names too). Windows with a parent keep the default interval (1 by
+  the specs and with Mesa). Win32 shares one context between all windows, so `setSwapInterval()` sets the interval at
+  each paint when the value or the window changes (parent windows: 1). No swap control (Xvfb's software GL): an info
+  line "No vsync: ..." and nothing else changes. SDL and X11 skip `redraw()` (so also layout) while a window is
+  minimized, hidden or unmapped (some drivers block a vsync'd swap of a window that isn't shown) and redraw when it is
+  shown, restored or mapped. Not checked anywhere: GLX on a GPU driver, the frame rate.
+- SDL on X11 installs an X error handler that ignores BadWindow from `X_SendEvent` (#1408): SDL's wakeup message
+  from another thread (timers, `postEvent()`) to a window being destroyed, a race in SDL 2.30-2.32 and SDL3 that
+  otherwise ends the app. SDL2's `SDL_WaitEventTimeout()` can also sleep with a pushed event queued (SDL issue
+  16908, fixed in SDL3 3.4.22); a key press still wakes it.
 - Fonts (`graphics/fonts.d`): `FontManager.instance`, `Font`, `FontRef`, glyph cache, subpixel rendering, hinting modes.
   - Backends: FreeType (`ftfonts.d`, with fontconfig on Linux), Win32 GDI (`win32fonts.d`), console fonts.
   - Kerning (PR #865): pair offsets from `FT_Get_Kerning` / `GetKerningPairsW` (kern table only, no GPOS), applied in
@@ -640,7 +662,8 @@ Backend feature gaps found by inspecting the code:
 
 `../dlangide` is the biggest real-world DlangUI app. Its own notes are in `../dlangide/AGENTS.md`.
 
-It depends on a dlangui version range from code.dlang.org (`~>0.28.0` since DlangIDE #637, PR #643; `~>0.27.0` since
+It depends on a dlangui version range from code.dlang.org (`~>0.30.1` since DlangIDE #719, PR #720; `~>0.30.0` since
+#712, PR #713; `~>0.29.0` since #651; `~>0.28.0` since #637, PR #643; `~>0.27.0` since
 #633, PR #636; `~>0.26.0` since #629; `~>0.25.1` since #623; git commit pins until v0.21.1, code.dlang.org listed only
 0.13.1 until 2026-11-24). After a release, raise the range in DlangIDE's four places (see its AGENTS.md) once
 code.dlang.org lists it. To build DlangIDE against this checkout, set `"dlangui": {"path": "../dlangui"}` in
