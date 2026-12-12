@@ -417,6 +417,13 @@ class SDLWindow : Window {
                 Log.i("Created successfully");
                 _platform.GLVersionMajor = versionMajor;
                 _platform.GLVersionMinor = versionMinor;
+                // vsync, as the software renderer has (SDL_RENDERER_PRESENTVSYNC): without it each mouse move redraws
+                // at once, as fast as the GPU can (DlangIDE #433); adaptive where supported, so that a late frame
+                // doesn't wait for the next one; for the new context, which is current. Top-level windows only: each
+                // window swaps on its own, so a dialog redrawn with its parent would wait for a second vertical blank;
+                // windows with a parent keep the driver default
+                if (!_parent && SDL_GL_SetSwapInterval(-1) != 0 && SDL_GL_SetSwapInterval(1) != 0)
+                    Log.i("No vsync: ", fromStringz(SDL_GetError())); // e.g. software GL on Xvfb
             }
             return _context !is null;
         }
@@ -1141,8 +1148,17 @@ class SDLWindow : Window {
         SDL_RenderCopy(_renderer, _texture, &rect, &rect);
     }
 
+    /// a redraw was skipped while the window was minimized or hidden: redraw when it is shown again
+    private bool _redrawSkipped;
+
     void redraw() {
         //Log.e("Widget instance count in SDLWindow.redraw: ", Widget.instanceCount());
+        // nothing to see; with vsync some drivers block the swap of a window that isn't shown (DlangIDE #433)
+        if (SDL_GetWindowFlags(_win) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) {
+            _redrawSkipped = true;
+            return;
+        }
+        _redrawSkipped = false;
         // check if size has been changed
         fixSize();
 
@@ -1953,6 +1969,8 @@ class SDLPlatform : Platform {
                                 }
                                 if (!_windowsMinimized && w.hasVisibleModalChild())
                                     w.restoreModalChilds();
+                                if (w._redrawSkipped)
+                                    w.invalidate();
                                 break;
                             case SDL_WINDOWEVENT_HIDDEN:
                                 debug(DebugSDL) Log.d("SDL_WINDOWEVENT_HIDDEN - ", w.windowCaption);
@@ -2015,6 +2033,8 @@ class SDLPlatform : Platform {
                                 version(linux) { //not sure if needed on Windows or OSX. Also need to check on FreeBSD
                                     w.invalidate();
                                 }
+                                if (w._redrawSkipped)
+                                    w.invalidate();
                                 break;
                             case SDL_WINDOWEVENT_ENTER:
                                 debug(DebugSDL) Log.d("SDL_WINDOWEVENT_ENTER - ", w.windowCaption);
