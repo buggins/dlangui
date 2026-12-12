@@ -1450,10 +1450,20 @@ class Window : CustomEventTarget {
         if(reason == FocusReason.TabFocus)
             targetState = State.Focused | State.KeyboardFocused;
         _focusStateToApply = targetState;
-        if (oldFocus is newFocus)
+        // unless a focus handler gives it back to the focused widget while an outer call has taken its focused state
+        // (#1430); not in an inactive window, where the focused widget doesn't have the state either
+        if (oldFocus is newFocus && !(_setFocusDepth > 0 && oldFocus !is null && !(oldFocus.state & State.Focused)))
             return oldFocus;
-        if (oldFocus !is null)
+        // a focus handler may call setFocus() itself: then the last call wins, and this one only takes back the
+        // focused state it gave (#1430)
+        immutable size_t call = ++_setFocusCalls;
+        _setFocusDepth++;
+        scope(exit) _setFocusDepth--; // also if a handler throws
+        if (oldFocus !is null) {
             oldFocus.resetState(State.Focused | State.KeyboardFocused);
+            if (_setFocusCalls != call)
+                return _focusedWidget;
+        }
         if (newFocus !is null && !isChild(newFocus)) {
             // removed by a focus handler of the old focus, which may have moved the focus elsewhere
             if (_focusedWidget !is oldFocus)
@@ -1469,11 +1479,20 @@ class Window : CustomEventTarget {
         if (newFocus !is null) {
             // when calling, setState(focused), window.focusedWidget is still previously focused widget
             debug(DebugFocus) Log.d("new focus: ", newFocus.id);
-            Widget outerNewFocus = _newFocus; // set if a focus handler called setFocus()
-            _newFocus = newFocus;
-            newFocus.setState(targetState);
-            immutable bool removed = _newFocus is null || !isChild(newFocus);
-            _newFocus = outerNewFocus;
+            bool removed;
+            {
+                Widget outerNewFocus = _newFocus; // set if a focus handler called setFocus()
+                _newFocus = newFocus;
+                scope(exit) _newFocus = outerNewFocus; // also if a handler throws
+                newFocus.setState(targetState);
+                removed = _newFocus is null || !isChild(newFocus);
+            }
+            if (_setFocusCalls != call) {
+                // e.g. passed on to another widget, which is now the focused one
+                if (!removed && newFocus !is _focusedWidget)
+                    newFocus.resetState(State.Focused | State.KeyboardFocused);
+                return _focusedWidget;
+            }
             if (removed) {
                 // by its focus handler, which may have added it again or moved the focus elsewhere
                 if (_focusedWidget !is oldFocus)
@@ -1493,6 +1512,10 @@ class Window : CustomEventTarget {
 
     /// the widget that is getting the focus, while its focus handlers run; null if it was removed by them
     private Widget _newFocus;
+    /// the number of setFocus() calls whose focus handlers are running (#1430)
+    private size_t _setFocusDepth;
+    /// the number of setFocus() calls that changed the focus, to see if a focus handler called it (#1430)
+    private size_t _setFocusCalls;
 
     /// Called by the parent of a widget before removing it: the widget may be added again, so it must not keep the
     /// focus state of itself, of a child or of a focus group (#1399). Doesn't call focus handlers: they could change
@@ -3472,4 +3495,139 @@ unittest {
     window.setFocus(menu);
     menu.deactivate(true);
     assert(window.focusedWidget is b && !(menu.state & State.Focused));
+}
+
+/// a focus handler that calls setFocus() itself: its call wins, and the outer call takes back only the focused state it
+/// gave (#1430)
+unittest {
+    import dlangui.widgets.layouts : VerticalLayout;
+    import dlangui.widgets.styles : useTestTheme;
+    static class TestWindow : Window {
+        override void show() {}
+        override @property dstring windowCaption() const { return null; }
+        override @property void windowCaption(dstring caption) {}
+        override @property void windowIcon(DrawBufRef icon) {}
+        override void invalidate() {}
+        override void close() {}
+    }
+    auto _ = useTestTheme();
+    auto window = new TestWindow();
+    scope(exit) destroy(window);
+    // root: a, group gb (b), group gc (c)
+    auto root = new VerticalLayout("root");
+    auto gb = new VerticalLayout("gb");
+    auto gc = new VerticalLayout("gc");
+    gb.focusGroup = true;
+    gc.focusGroup = true;
+    auto a = new Widget("a"), b = new Widget("b"), c = new Widget("c");
+    gb.addChild(b);
+    gc.addChild(c);
+    root.addChild(a);
+    root.addChild(gb);
+    root.addChild(gc);
+    window.mainWidget = root;
+    enum FOCUS = State.Focused | State.KeyboardFocused;
+    string calls;
+    void log(Widget w, bool focused) { calls ~= w.id ~ (focused ? "+" : "-") ~ " "; }
+    bool onlyFocused(Widget w) {
+        foreach (x; [a, b, c])
+            if (((x.state & State.Focused) != 0) != (x is w))
+                return false;
+        return window.focusedWidget is w;
+    }
+    // the widget getting the focus passes it on
+    window.setFocus(a);
+    b.focusChange = delegate(Widget w, bool focused) {
+        log(w, focused);
+        if (focused)
+            window.setFocus(c);
+        return true;
+    };
+    calls = null;
+    assert(window.setFocus(b, FocusReason.TabFocus) is c && onlyFocused(c), calls);
+    assert(calls == "b+ b- ", calls);
+    assert(!(b.state & FOCUS) && (gc.state & State.WindowFocused) && !(gb.state & State.WindowFocused));
+    // ... and gets it back from the next one
+    window.setFocus(a);
+    b.focusChange = delegate(Widget w, bool focused) {
+        if (focused) {
+            b.focusChange.clear();
+            window.setFocus(c);
+        }
+        return true;
+    };
+    c.focusChange = delegate(Widget w, bool focused) {
+        if (focused) {
+            c.focusChange.clear();
+            window.setFocus(b);
+        }
+        return true;
+    };
+    assert(window.setFocus(b) is b && onlyFocused(b) && (gb.state & State.WindowFocused) && !(gc.state & State.WindowFocused));
+    // ... or gives it back to the widget that lost it
+    window.setFocus(a);
+    b.focusChange = delegate(Widget w, bool focused) {
+        if (focused) {
+            b.focusChange.clear();
+            window.setFocus(a);
+        }
+        return true;
+    };
+    assert(window.setFocus(b) is a && onlyFocused(a) && !(gb.state & State.WindowFocused));
+    // a handler that throws leaves nothing behind
+    b.focusChange = delegate(Widget w, bool focused) {
+        if (focused) {
+            b.focusChange.clear();
+            throw new Exception("handler");
+        }
+        return true;
+    };
+    bool thrown;
+    try
+        window.setFocus(b);
+    catch (Exception e)
+        thrown = true; // as a test of the cleanup only
+    assert(thrown && window._setFocusDepth == 0 && window._newFocus is null);
+    b.resetState(FOCUS); // given before the handler threw
+    window.setFocus(c);
+    assert(onlyFocused(c));
+    calls = null;
+    c.focusChange = delegate(Widget w, bool focused) {
+        log(w, focused);
+        return true;
+    };
+    assert(window.setFocus(c) is c && calls is null && onlyFocused(c)); // the focused widget again: no change
+    c.focusChange.clear();
+    // the widget losing the focus keeps it
+    window.setFocus(a);
+    a.focusChange = delegate(Widget w, bool focused) {
+        log(w, focused);
+        if (!focused) {
+            a.focusChange.clear();
+            window.setFocus(a);
+        }
+        return true;
+    };
+    b.focusChange = delegate(Widget w, bool focused) {
+        log(w, focused);
+        return true;
+    };
+    calls = null;
+    assert(window.setFocus(b) is a && onlyFocused(a), calls);
+    assert(calls == "a- ", calls);
+    b.focusChange.clear();
+    // ... or gives it to another widget
+    a.focusChange = delegate(Widget w, bool focused) {
+        if (!focused) {
+            a.focusChange.clear();
+            window.setFocus(c);
+        }
+        return true;
+    };
+    assert(window.setFocus(b) is c && onlyFocused(c) && !(gb.state & State.WindowFocused));
+    // the same widget again in an inactive window doesn't get the focused state back
+    window.removeFocus();
+    assert(window.setFocus(c) is c && !(c.state & State.Focused));
+    window.applyFocus();
+    assert(onlyFocused(c));
 }
