@@ -322,6 +322,62 @@ static if (ENABLE_OPENGL) {
             SwapBuffers(hDC);
         }
 
+        private alias PFNWGLSWAPINTERVALEXTPROC = extern(Windows) BOOL function(int interval) nothrow @nogc;
+        private alias PFNWGLGETEXTENSIONSSTRINGEXTPROC = extern(Windows) const(char)* function() nothrow @nogc;
+        private alias PFNWGLGETEXTENSIONSSTRINGARBPROC = extern(Windows) const(char)* function(HDC hdc) nothrow @nogc;
+
+        /// the context wglSwapIntervalEXT was looked up for (the context is re-created for multisampling)
+        private HGLRC _swapIntervalContext;
+        private PFNWGLSWAPINTERVALEXTPROC _wglSwapIntervalEXT;
+        /// the interval for top-level windows: -1 (adaptive vsync, WGL_EXT_swap_control_tear) or 1
+        private int _vsyncInterval;
+        /// the interval last set and the window it was set for (null: none yet); the spec ties the interval to the
+        /// window the context is bound to, some drivers to the context
+        private int _swapInterval;
+        private HWND _swapIntervalWindow;
+
+        /// sets the swap interval for the window being painted, with the context current on its DC (#1435, as for
+        /// SDL in #1434): vsync for top-level windows; without it each mouse move over a widget that changes its look
+        /// redraws and swaps at once, as fast as the GPU can (DlangIDE #433); adaptive where supported, so that a late
+        /// frame doesn't wait for the next vertical blank. 1 for windows with a parent: the default interval they
+        /// would have with a context of their own (with SDL and X11 they keep the default); all windows share this
+        /// context, so it would carry the value of the window painted before. Set when the value or the window
+        /// changes.
+        void setSwapInterval(HDC hDC, HWND hwnd, bool topLevel) {
+            if (_swapIntervalContext !is _hGLRC) {
+                _swapIntervalContext = _hGLRC;
+                _swapIntervalWindow = null;
+                _wglSwapIntervalEXT = null;
+                // wglGetProcAddress returns a pointer only with a current context; the extension list says what works
+                const(char)* p;
+                if (auto getExtensionsEXT = cast(PFNWGLGETEXTENSIONSSTRINGEXTPROC)wglGetProcAddress(
+                        "wglGetExtensionsStringEXT"))
+                    p = getExtensionsEXT();
+                else if (auto getExtensionsARB = cast(PFNWGLGETEXTENSIONSSTRINGARBPROC)wglGetProcAddress(
+                        "wglGetExtensionsStringARB"))
+                    p = getExtensionsARB(hDC);
+                const(char)[] extensions = p ? fromStringz(p) : null;
+                if (hasExtensionName(extensions, "WGL_EXT_swap_control"))
+                    _wglSwapIntervalEXT = cast(PFNWGLSWAPINTERVALEXTPROC)wglGetProcAddress("wglSwapIntervalEXT");
+                _vsyncInterval = hasExtensionName(extensions, "WGL_EXT_swap_control_tear") ? -1 : 1;
+                if (!_wglSwapIntervalEXT)
+                    Log.i("No vsync: no WGL_EXT_swap_control");
+            }
+            if (!_wglSwapIntervalEXT)
+                return;
+            int interval = topLevel ? _vsyncInterval : 1;
+            if (interval == _swapInterval && hwnd is _swapIntervalWindow)
+                return;
+            if (!_wglSwapIntervalEXT(interval) && interval < 0) {
+                // adaptive vsync refused: plain vsync
+                _vsyncInterval = interval = 1;
+                if (!_wglSwapIntervalEXT(interval))
+                    Log.i("No vsync: wglSwapIntervalEXT failed");
+            }
+            _swapInterval = interval;
+            _swapIntervalWindow = hwnd;
+        }
+
         int multisampleFormat(HDC hdc, int samples)
         {
             GLint pixelFormat;
@@ -592,6 +648,7 @@ class Win32Window : Window {
             //scope(exit) EndPaint(_hwnd, &ps);
             HDC hdc = GetDC(_hwnd);
             sharedGLContext.bind(hdc);
+            sharedGLContext.setSwapInterval(hdc, _hwnd, !_w32parent);
             //_glSupport = _gl;
             glDisable(GL_DEPTH_TEST);
             glViewport(0, 0, _dx, _dy);

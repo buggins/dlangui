@@ -649,6 +649,48 @@ class X11Window : DWindow {
         // the context is in the share group of the windows' contexts (the first one, or created sharing with
         // another): not after the fallback to a context of its own (#1265)
         private bool _glcShared;
+
+        private alias PFNGLXSWAPINTERVALEXTPROC = extern(C) void function(Display* dpy, GLXDrawable drawable,
+            int interval) nothrow @nogc;
+        private alias PFNGLXSWAPINTERVALMESAPROC = extern(C) int function(uint interval) nothrow @nogc;
+        private alias PFNGLXSWAPINTERVALSGIPROC = extern(C) int function(int interval) nothrow @nogc;
+
+        /// vsync for a top-level window (#1435, as for SDL in #1434): without it each mouse move over a widget that
+        /// changes its look redraws and swaps at once, as fast as the GPU can (DlangIDE #433); adaptive where
+        /// supported, so that a late frame doesn't wait for the next vertical blank. Windows with a parent keep the
+        /// default interval, as with SDL (1 by the extension specs and with Mesa; some drivers default to 0). Called
+        /// with the window's new context current.
+        private void setVsync() {
+            if (_parent)
+                return;
+            const(char)* p = glXQueryExtensionsString(x11display, x11screen);
+            const(char)[] extensions = p ? fromStringz(p) : null;
+            // glXGetProcAddress returns a pointer for unknown names too: the extension list says what works
+            if (hasExtensionName(extensions, "GLX_EXT_swap_control")) {
+                auto swapIntervalEXT = cast(PFNGLXSWAPINTERVALEXTPROC)glXGetProcAddress(
+                    cast(const(ubyte)*)"glXSwapIntervalEXT".ptr);
+                if (swapIntervalEXT) {
+                    // for the window (drawable), not the context
+                    swapIntervalEXT(x11display, cast(GLXDrawable)_win,
+                        hasExtensionName(extensions, "GLX_EXT_swap_control_tear") ? -1 : 1);
+                    return;
+                }
+            }
+            // for the current context's drawable; 1: neither has adaptive vsync
+            if (hasExtensionName(extensions, "GLX_MESA_swap_control")) {
+                auto swapIntervalMESA = cast(PFNGLXSWAPINTERVALMESAPROC)glXGetProcAddress(
+                    cast(const(ubyte)*)"glXSwapIntervalMESA".ptr);
+                if (swapIntervalMESA && swapIntervalMESA(1) == 0)
+                    return;
+            }
+            if (hasExtensionName(extensions, "GLX_SGI_swap_control")) {
+                auto swapIntervalSGI = cast(PFNGLXSWAPINTERVALSGIPROC)glXGetProcAddress(
+                    cast(const(ubyte)*)"glXSwapIntervalSGI".ptr);
+                if (swapIntervalSGI && swapIntervalSGI(1) == 0)
+                    return;
+            }
+            Log.i("No vsync: no GLX swap control extension"); // e.g. software GL on Xvfb
+        }
     }
 
     /// creates the OpenGL context in show() (also for a window that isn't mapped yet); once: show() can be called
@@ -674,6 +716,8 @@ class X11Window : DWindow {
                         glXDestroyContext(x11display, _glc);
                         _glc = null;
                     }
+                    if (_enableOpengl)
+                        setVsync();
                 }
             }
             if (_enableOpengl) {
@@ -1539,8 +1583,18 @@ class X11Window : DWindow {
         }
     }
 
+    /// a redraw was skipped while the window wasn't mapped: redraw when it is mapped again
+    private bool _redrawSkipped;
+
     void redraw() {
         _lastRedrawEventCode = 0;
+        // nothing to see (minimized windows are unmapped too); with vsync some drivers block the swap of a window
+        // that isn't shown (#1435)
+        if (!_viewable) {
+            _redrawSkipped = true;
+            return;
+        }
+        _redrawSkipped = false;
         //Use values cached by ConfigureNotify to avoid XGetWindowAttributes call.
         //XWindowAttributes window_attributes_return;
         //XGetWindowAttributes(x11display, _win, &window_attributes_return);
@@ -2407,6 +2461,9 @@ class X11Platform : Platform {
                     if (state == WindowState.unspecified)
                         state = WindowState.normal;
                     w.handleWindowStateChange(state);
+                    // an Expose usually follows, but not for every server and window manager
+                    if (w._redrawSkipped)
+                        w.invalidate();
                 }
                 break;
             case UnmapNotify:
