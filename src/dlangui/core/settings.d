@@ -1746,14 +1746,43 @@ final class Setting {
         }
     }
 
-    /// save to file
+    /// save to file; written to a temporary file that then replaces it (`writeFileSafely`, #1442), so a write cut off
+    /// by a crash, a power loss or a full disk leaves the old file, not a truncated one. An existing file that can't
+    /// be written (e.g. read-only) is left alone and false returned (#1418), as a rename could replace it
     bool save(string filename, bool pretty = true) {
         try {
-            write(filename, toJSON(pretty));
-            return true;
+            if (exists(filename) && !isWritableFile(filename)) {
+                Log.e("Settings file ", filename, " is not writable: not saved");
+                return false;
+            }
+            return writeSettingsFile(filename, toJSON(pretty)); // logs why if it fails
         } catch (Exception e) {
             logError("exception while saving settings file: ", e);
             return false;
+        }
+    }
+
+    // @trusted: writeFileSafely is @system for its OS calls; it only reads `json` within its length and keeps no
+    // reference to it or to `filename`
+    private static bool writeSettingsFile(string filename, string json) @trusted {
+        import dlangui.core.files : writeFileSafely;
+        import dlangui.core.filewatch : FileState;
+        FileState written;
+        return writeFileSafely(filename, cast(const(ubyte)[])json, written);
+    }
+
+    /// whether the existing file `filename` may be written: not read-only (POSIX: by its mode, for this user)
+    // @trusted: access() gets a NUL-terminated copy of the name (toStringz) and keeps no reference to it
+    private static bool isWritableFile(string filename) @trusted {
+        version (Posix) {
+            import core.sys.posix.unistd : access, W_OK;
+            import std.string : toStringz;
+            return access(toStringz(filename), W_OK) == 0;
+        } else version (Windows) {
+            enum uint FILE_ATTRIBUTE_READONLY = 1;
+            return (getAttributes(filename) & FILE_ATTRIBUTE_READONLY) == 0;
+        } else {
+            return true;
         }
     }
 
@@ -2702,6 +2731,31 @@ unittest {
     f.setting.setInteger("a", 2);
     assert(f.loaded && !f.save() && readText(fn) == `{"a": 1}`);
     setAttributes(fn, attributes);
+    assert(f.save() && (new SettingsFile(fn)).setting.getInteger("a") == 2);
+}
+
+// SettingsFile: a write that fails part way leaves the old file, and no temporary file (#1442)
+unittest {
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists, readText, dirEntries, SpanMode;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.array : array;
+    import dlangui.core.files : safeWriteTestHook;
+    string dir = buildPath(tempDir, "dlangui_settings_safe_unittest" ~ to!string(thisProcessID));
+    mkdirRecurse(dir);
+    scope(exit) rmdirRecurse(dir);
+    string fn = buildPath(dir, "settings.json");
+    auto f = new SettingsFile(fn);
+    f.setting.setInteger("a", 1);
+    assert(f.save());
+    immutable string saved = readText(fn);
+    f.setting.setInteger("a", 2);
+    safeWriteTestHook = (string tmp) { throw new Exception("simulated cut-off write"); };
+    scope(exit) safeWriteTestHook = null;
+    assert(!f.save());
+    safeWriteTestHook = null;
+    assert(readText(fn) == saved && (new SettingsFile(fn)).setting.getInteger("a") == 1);
+    assert(dirEntries(dir, SpanMode.shallow).array.length == 1);
     assert(f.save() && (new SettingsFile(fn)).setting.getInteger("a") == 2);
 }
 
