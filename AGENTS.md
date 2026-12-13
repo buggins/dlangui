@@ -165,7 +165,10 @@ There are no GUI or integration tests. Testing tips:
   - X11 checks without touching the user's display (packages xvfb, x11-xserver-utils, x11-apps):
     a private server `Xvfb :99 -screen 0 1280x800x24 -nolisten tcp -noreset`, apps run with `DISPLAY=:99`. Without a
     window manager the X11 backend dies with BadAtom (#1181): create the `_NET_WM_*` atoms on :99 first (a small ctypes
-    script calling `XInternAtom`). Screenshots: `xwd -root` -> PNG (a small converter, no PIL needed); close the
+    script calling `XInternAtom`). Screenshots: `xwd -root` -> PNG (a small converter, no PIL needed; step through a
+    row by the header's `bits_per_pixel`, not a fixed 4: it is 32 on an `x24` screen, but 24 (packed 3 bytes, with
+    `bytes_per_line` unchanged) while a window with another visual is shown, such as an SDL GL window; reading 4
+    gives an image squeezed to 0.75 of its width with wrong colors, and clicks placed from it miss); close the
     app normally with a `WM_DELETE_WINDOW` ClientMessage to the windows on :99 (a small ctypes script). `Xft.dpi` on
     :99 only: `echo "Xft.dpi: 144" | DISPLAY=:99 xrdb -merge`. gdb can't attach (ptrace_scope); start under gdb.
     Window manager on :99 only: `DISPLAY=:99 openbox &` (package openbox). Window states (#1190, PR #1199):
