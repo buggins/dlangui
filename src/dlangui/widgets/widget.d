@@ -333,6 +333,13 @@ public:
         invalidate();
         checkChange(this, checked);
     }
+    /// counts handleIndeterminateChange() calls of the state setter: a change made again by a listener of another
+    /// change is reported once
+    private uint _indeterminateReports;
+    /// override to handle changes of State.Indeterminate (CheckBox.indeterminateChange, #254)
+    protected void handleIndeterminateChange(bool indeterminate) {
+        invalidate();
+    }
     /// set new widget state (set of flags from State enum); `State.WindowFocused` is not set here: it comes from the
     /// focus group (`focusGroupFocused`), and the stored bit stays as it is (#1344: a child that changed any flag
     /// while its group had the window focus stored the bit and kept the focused look after the group lost it)
@@ -343,6 +350,7 @@ public:
         if (newState != _state) {
             uint oldState = _state;
             _state = newState;
+            immutable uint indeterminateReports = _indeterminateReports;
             // need to redraw
             invalidate();
             // notify focus changes
@@ -355,6 +363,11 @@ public:
                 handleCheckChange(false);
             else if (!(oldState & State.Checked) && (newState & State.Checked))
                 handleCheckChange(true);
+            // unless a listener above has changed it again: that change was reported
+            if (((oldState ^ newState) & State.Indeterminate) && _indeterminateReports == indeterminateReports) {
+                _indeterminateReports++;
+                handleIndeterminateChange((newState & State.Indeterminate) != 0);
+            }
         }
         return this;
     }

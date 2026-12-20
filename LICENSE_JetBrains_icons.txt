@@ -20,6 +20,8 @@ Each file says so in its comment.
     btn_check_on, btn_radio_on                            checkBoxSelected.svg, radioSelected.svg
     btn_check_on_focused, _on_pressed (and radio)         checkBoxSelectedFocused.svg, radioSelectedFocused.svg
     btn_check_on_disabled (and radio)                     checkBoxSelectedDisabled.svg, radioSelectedDisabled.svg
+    btn_check_indeterminate, _focused, _pressed,          the btn_check_on files above, with a dash in
+    _disabled                                             place of the check mark
 
 views/res/emblem-important.9x9.svg and emblem-important_dark.9x9.svg are
 status/error.svg and status/error_dark.svg in blue instead of red (each file

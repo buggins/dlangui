@@ -3,6 +3,10 @@ res/i18n/std_pl.ini
 res/i18n/std_ru.ini
 res/console_theme_default.xml
 res/btn_check.xml
+res/btn_check_indeterminate.tim
+res/btn_check_indeterminate_pressed.tim
+res/btn_check_indeterminate_focused.tim
+res/btn_check_indeterminate_disabled.tim
 res/btn_check_on.tim
 res/btn_check_on_pressed.tim
 res/btn_check_on_focused.tim

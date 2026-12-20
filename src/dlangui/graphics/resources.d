@@ -1552,6 +1552,8 @@ void extractStateFlags(AttributeSet attr, ref uint stateMask, ref uint stateValu
     extractStateFlag(attr, "state_selected", "android:state_selected", State.Selected, stateMask, stateValue);
     extractStateFlag(attr, "state_checkable", "android:state_checkable", State.Checkable, stateMask, stateValue);
     extractStateFlag(attr, "state_checked", "android:state_checked", State.Checked, stateMask, stateValue);
+    extractStateFlag(attr, "state_indeterminate", "android:state_indeterminate", State.Indeterminate, stateMask,
+            stateValue);
     extractStateFlag(attr, "state_enabled", "android:state_enabled", State.Enabled, stateMask, stateValue);
     extractStateFlag(attr, "state_activated", "android:state_activated", State.Activated, stateMask, stateValue);
     extractStateFlag(attr, "state_window_focused", "android:state_window_focused", State.WindowFocused, stateMask, stateValue);
@@ -1574,6 +1576,7 @@ android:state_hovered=["true" | "false"]
 android:state_selected=["true" | "false"]
 android:state_checkable=["true" | "false"]
 android:state_checked=["true" | "false"]
+android:state_indeterminate=["true" | "false"]
 android:state_enabled=["true" | "false"]
 android:state_activated=["true" | "false"]
 android:state_window_focused=["true" | "false"] />

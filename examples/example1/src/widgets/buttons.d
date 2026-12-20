@@ -74,6 +74,8 @@ class ButtonsExample : VerticalLayout
         //buttons2.addChild(new ResizerWidget());
         buttons2.addChild(new CheckBox("btn3", "CheckBox 3"d));
         buttons2.addChild(new CheckBox("btn4", "CheckBox 4"d));
+        // clicks cycle through unchecked, indeterminate and checked (#254)
+        buttons2.addChild(new CheckBox("btnTristate", "Tristate"d).tristate(true).indeterminate(true));
         addChild(buttons2);
 
         addChild(new VSpacer());
@@ -109,10 +111,43 @@ class ButtonsExample : VerticalLayout
 
         buttons2 = new VerticalLayout();
         buttons2.addChild(new TextWidget(null, "CheckBoxes"d));
-        buttons2.addChild(new CheckBox("btn1", "CheckBox 1"d));
-        buttons2.addChild(new CheckBox("btn2", "CheckBox 2"d));
-        buttons2.addChild(new CheckBox("btn3", "CheckBox 3"d));
-        buttons2.addChild(new CheckBox("btn4", "CheckBox 4"d));
+        // "All": checked when all four are, indeterminate when some are; a click checks or unchecks all (#254)
+        auto all = new CheckBox("btnAll", "All"d);
+        CheckBox[] items;
+        foreach (i; 1 .. 5)
+            items ~= new CheckBox("btn" ~ cast(char)('0' + i), "CheckBox "d ~ cast(dchar)('0' + i));
+        all.indeterminate = true;
+        items[1].checked = true;
+        bool updating;
+        foreach (item; items) {
+            item.checkChange = delegate(Widget w, bool checked) {
+                if (updating)
+                    return true;
+                size_t count;
+                foreach (it; items)
+                    if (it.checked)
+                        count++;
+                updating = true;
+                scope(exit) updating = false;
+                if (count == 0 || count == items.length)
+                    all.checked = count == items.length;
+                else
+                    all.indeterminate = true;
+                return true;
+            };
+        }
+        all.checkChange = delegate(Widget w, bool checked) {
+            if (updating)
+                return true;
+            updating = true;
+            scope(exit) updating = false;
+            foreach (it; items)
+                it.checked = checked;
+            return true;
+        };
+        buttons2.addChild(all);
+        foreach (item; items)
+            buttons2.addChild(item.margins(Rect(16, 0, 0, 0)));
         hlayout2.addChild(buttons2);
         hlayout2.addChild(new HSpacer());
 
