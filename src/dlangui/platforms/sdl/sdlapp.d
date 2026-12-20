@@ -916,7 +916,7 @@ class SDLWindow : Window {
                             // fullscreen had the screen's
                             if (!_restoreRectPending && _stateBeforeMinimized == WindowState.normal) {
                                 _restoreRectPending = true;
-                                _restoreRect = _windowRect;
+                                _restoreRect = normalWindowRect; // kept up to date while minimized (#1451)
                             }
                         } else if (_restoreRectPending
                                 && !(sdlFlags & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN))) {
@@ -965,19 +965,50 @@ class SDLWindow : Window {
                     fitIntoWorkArea(x, y, w, h);
                 positionSet = positionSet || x != curX || y != curY;
                 sizeSet = sizeSet || w != curW || h != curH;
-                // a pending normal request applies the requested ones again when the window comes back, fitted with
-                // the rest of its rectangle (#1263)
-                if (_restoreRectPending) {
-                    if (positionGiven) {
-                        _restoreRect.left = newWindowRect.left;
-                        _restoreRect.top = newWindowRect.top;
+                // Linux: the normal rectangle with the requested size or position, fitted with the rest of it, for a
+                // pending normal request, which applies it when the window comes back (#1263), and for a window
+                // minimized from the normal state: handleWindowStateChange() records no normal rectangle while SDL
+                // reports the window minimized, and SDL may send no event for the change when it comes back (#1451)
+                bool minimizedFromNormal = false;
+                version(linux) {
+                    immutable uint sdlFlagsNow = SDL_GetWindowFlags(_win);
+                    // minimized from the normal state: recorded so, or with a pending normal request; not while
+                    // _windowState is another one, e.g. normal requested for a window minimized while maximized,
+                    // which comes back maximized (#1217)
+                    minimizedFromNormal = (sdlFlagsNow & SDL_WINDOW_MINIMIZED)
+                        && !(sdlFlagsNow & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN))
+                        && (_restoreRectPending
+                            || (_windowState == WindowState.minimized && _stateBeforeMinimized == WindowState.normal));
+                    if (_restoreRectPending || minimizedFromNormal) {
+                        Rect base = _restoreRectPending ? _restoreRect : normalWindowRect;
+                        // none recorded yet (minimized before the first rectangle event): SDL's
+                        if (base.left == int.min || base.top == int.min || base.right <= 0 || base.bottom <= 0)
+                            base = Rect(curX, curY, curW, curH);
+                        Rect target = base;
+                        if (positionGiven) {
+                            target.left = newWindowRect.left;
+                            target.top = newWindowRect.top;
+                        }
+                        if (sizeGiven) {
+                            target.right = newWindowRect.right;
+                            target.bottom = newWindowRect.bottom;
+                        }
+                        if (!(_flags & WindowFlag.Fullscreen))
+                            fitIntoWorkArea(target.left, target.top, target.right, target.bottom);
+                        if (_restoreRectPending)
+                            _restoreRect = target;
+                        // SDL gets the requested parts, and the ones the fitting changed, of the normal rectangle:
+                        // not the rest, as SDL's rectangle of an iconified window can be wrong
+                        if (minimizedFromNormal) {
+                            _normalWindowRect = target;
+                            x = target.left;
+                            y = target.top;
+                            w = target.right;
+                            h = target.bottom;
+                            positionSet = positionGiven || x != base.left || y != base.top;
+                            sizeSet = sizeGiven || w != base.right || h != base.bottom;
+                        }
                     }
-                    if (sizeGiven) {
-                        _restoreRect.right = newWindowRect.right;
-                        _restoreRect.bottom = newWindowRect.bottom;
-                    }
-                    if (!(_flags & WindowFlag.Fullscreen))
-                        fitIntoWorkArea(_restoreRect.left, _restoreRect.top, _restoreRect.right, _restoreRect.bottom);
                 }
                 // not an unchanged one for an iconified window: SDL then reports a wrong position (openbox, #1263)
                 bool minimized = false;
@@ -989,6 +1020,9 @@ class SDLWindow : Window {
                 if (sizeSet && (!minimized || w != curW || h != curH))
                     SDL_SetWindowSize(_win, w, h);
                 newWindowRect = Rect(positionSet ? x : int.min, positionSet ? y : int.min, sizeSet ? w : int.min, sizeSet ? h : int.min);
+                // windowRect: all of the normal rectangle, not the old parts SDL reported for the iconified window
+                if (minimizedFromNormal)
+                    newWindowRect = _normalWindowRect;
                 rectChanged = true;
                 res = true;
             }
