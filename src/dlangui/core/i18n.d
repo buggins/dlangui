@@ -292,7 +292,7 @@ struct UIStringCollection {
                 _items.length = _items.length * 2;
         }
         for (size_t i = _length; i > index; i--) {
-            _items[i] = _items[i + 1];
+            _items[i] = _items[i - 1]; // was [i + 1]: an insert before the end lost items (#179)
         }
         _items[index] = item;
         _length++;
@@ -567,3 +567,20 @@ private UIStringTranslator _i18n;
     assert(UIStringList.splitLines("\uFEFF") == UIStringList.splitLines("")); // only the mark: as an empty file
 }
 
+// UIStringCollection: an item inserted before the end moves the following items up (#179)
+unittest {
+    UIStringCollection c;
+    c.add("a"d);
+    c.add("c"d);
+    c.add("b"d, 1);
+    c.add("z"d, 0);
+    assert(c.length == 4);
+    dstring[] values;
+    foreach (i; 0 .. c.length)
+        values ~= c[i].value;
+    assert(values == ["z"d, "a"d, "b"d, "c"d]);
+    // growing the storage (8 slots first) keeps the order
+    foreach (n; 0 .. 6)
+        c.add([cast(dchar)('0' + n)].idup, 0);
+    assert(c.length == 10 && c[0].value == "5"d && c[5].value == "0"d && c[9].value == "c"d);
+}
