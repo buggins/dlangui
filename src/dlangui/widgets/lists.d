@@ -259,7 +259,7 @@ class StringListAdapterBase : ListAdapterBase {
     StringListAdapterBase remove(int index) {
         if (index < 0 || index >= _items.length)
             return this;
-        for (int i = 0; i < _items.length - 1; i++) {
+        for (int i = index; i < _items.length - 1; i++) { // from 0, ids and states moved to other items (#179)
             _intIds[i] = _intIds[i + 1];
             _stringIds[i] = _stringIds[i + 1];
             _iconIds[i] = _iconIds[i + 1];
@@ -274,8 +274,84 @@ class StringListAdapterBase : ListAdapterBase {
         return this;
     }
 
-    /// add new item
+    /// compares the texts of two items: negative if a goes first, 0 if they are equal, positive if b goes first
+    alias ItemComparator = int delegate(dstring a, dstring b);
+    protected ItemComparator _comparator;
+
+    /**
+        Keeps the items sorted by cmp, e.g. `adapter.comparator = (a, b) => icmp(a, b);` (std.uni), or in the order
+        they are added if null; cmp must be a consistent order (equal texts give 0). Setting it sorts the items now;
+        add() then inserts each item at its place (its index is ignored), after equal ones, and replacing the items
+        sorts them. Ids, icons and states (selection) move with their items, and a ListWidget follows its selected
+        item; a ComboBox keeps its selected index, so sort its items before they can be selected and add none later.
+        Items from string resources are sorted by their text in the current language: after a language change, set
+        the comparator again to sort them anew (#179).
+     */
+    @property StringListAdapterBase comparator(ItemComparator cmp) {
+        _comparator = cmp;
+        sortItems();
+        return this;
+    }
+    /// ditto
+    @property ItemComparator comparator() {
+        return _comparator;
+    }
+
+    /// sorts the items by the comparator, keeping equal ones in their order, with their ids, icons and states; notify:
+    /// call updateViews() after a sort
+    protected void sortItems(bool notify = true) {
+        import std.algorithm : sort, SwapStrategy;
+        import std.range : iota;
+        import std.array : array;
+        if (!_comparator || _items.length < 2)
+            return;
+        updateStatesLength();
+        dstring[] texts = new dstring[_items.length];
+        foreach (i; 0 .. _items.length)
+            texts[i] = _items[i].value;
+        int[] order = iota(_items.length).array;
+        order.sort!((a, b) => _comparator(texts[a], texts[b]) < 0, SwapStrategy.stable);
+        UIString[] items = new UIString[_items.length];
+        int[] intIds = new int[_items.length];
+        string[] stringIds = new string[_items.length];
+        string[] iconIds = new string[_items.length];
+        uint[] states = new uint[_items.length];
+        foreach (i, from; order) {
+            items[i] = _items[from];
+            intIds[i] = _intIds[from];
+            stringIds[i] = _stringIds[from];
+            iconIds[i] = _iconIds[from];
+            states[i] = _states[from];
+        }
+        foreach (i, item; items)
+            _items[i] = item;
+        _intIds = intIds;
+        _stringIds = stringIds;
+        _iconIds = iconIds;
+        _states = states;
+        if (notify)
+            updateViews();
+    }
+
+    /// the index add() inserts an item with text at while there is a comparator: after the last item that isn't
+    /// greater
+    protected int sortedIndex(dstring text) {
+        int lo = 0;
+        int hi = _items.length;
+        while (lo < hi) {
+            immutable int mid = lo + (hi - lo) / 2;
+            if (_comparator(text, _items[mid].value) < 0)
+                hi = mid;
+            else
+                lo = mid + 1;
+        }
+        return lo;
+    }
+
+    /// add new item; at its sorted place if there is a comparator
     StringListAdapterBase add(UIString item, int index = -1) {
+        if (_comparator)
+            index = sortedIndex(item.value);
         if (index < 0 || index > _items.length)
             index = _items.length;
         _items.add(item, index);
@@ -305,6 +381,12 @@ class StringListAdapterBase : ListAdapterBase {
         return add(UIString.fromRaw(item), index);
     }
 
+    /// notify listeners about list items changes; the cached item widget (_lastItemIndex) may show another item now
+    override void updateViews() {
+        _lastItemIndex = -1;
+        super.updateViews();
+    }
+
     /** Access to items collection. */
     @property ref const(UIStringCollection) items() { return _items; }
 
@@ -321,6 +403,7 @@ class StringListAdapterBase : ListAdapterBase {
             _iconIds[i] = null;
             _states[i] = State.Enabled;
         }
+        sortItems(false);
         updateViews();
         return this;
     }
@@ -338,6 +421,7 @@ class StringListAdapterBase : ListAdapterBase {
             _iconIds[i] = null;
             _states[i] = State.Enabled;
         }
+        sortItems(false);
         updateViews();
         return this;
     }
@@ -355,6 +439,7 @@ class StringListAdapterBase : ListAdapterBase {
             _iconIds[i] = values[i].iconId;
             _states[i] = State.Enabled;
         }
+        sortItems(false);
         updateViews();
         return this;
     }
@@ -667,6 +752,8 @@ class ListWidget : WidgetGroup, OnScrollHandler, OnAdapterChangeHandler {
     protected ListAdapter _adapter;
     /// when true, need to destroy adapter on list destroy
     protected bool _ownAdapter;
+    /// true while the adapter is replaced: onAdapterChange() then doesn't follow item states (#179)
+    private bool _adapterReplaced;
 
     /// get adapter
     @property ListAdapter adapter() { return _adapter; }
@@ -682,6 +769,8 @@ class ListWidget : WidgetGroup, OnScrollHandler, OnAdapterChangeHandler {
         if (_adapter)
             _adapter.connect(this);
         _ownAdapter = false;
+        _adapterReplaced = true;
+        scope(exit) _adapterReplaced = false;
         onAdapterChange(_adapter);
         return this;
     }
@@ -697,6 +786,8 @@ class ListWidget : WidgetGroup, OnScrollHandler, OnAdapterChangeHandler {
         if (_adapter)
             _adapter.connect(this);
         _ownAdapter = true;
+        _adapterReplaced = true;
+        scope(exit) _adapterReplaced = false;
         onAdapterChange(_adapter);
         return this;
     }
@@ -757,11 +848,34 @@ class ListWidget : WidgetGroup, OnScrollHandler, OnAdapterChangeHandler {
     override void onAdapterChange(ListAdapter source) {
         // forget selected / hovered item if it does not exist anymore (e.g. list is cleared and refilled, #718);
         // otherwise next selection or hover change would reset state of non-existing item
+        // the selected or hovered item moved (an item inserted or removed before it, the items sorted, #179): its
+        // state moved with it; still the same item, so no itemSelected. Not for another adapter: its states are
+        // from elsewhere
+        if (!_adapterReplaced) {
+            _selectedItemIndex = itemWithState(_selectedItemIndex, State.Selected);
+            _hoverItemIndex = itemWithState(_hoverItemIndex, State.Hovered);
+        }
         if (_selectedItemIndex >= itemCount)
             _selectedItemIndex = -1;
         if (_hoverItemIndex >= itemCount)
             _hoverItemIndex = -1;
         requestLayout();
+    }
+
+    /// index if that item has state, else the only item that has it, else index (adapters that keep no states, such
+    /// as ListAdapterBase; none or several items have it: an adapter shared with another list)
+    protected int itemWithState(int index, uint state) {
+        if (index < 0 || !_adapter || (index < itemCount && (_adapter.itemState(index) & state)))
+            return index;
+        int found = -1;
+        foreach (i; 0 .. itemCount) {
+            if (_adapter.itemState(i) & state) {
+                if (found >= 0)
+                    return index;
+                found = i;
+            }
+        }
+        return found >= 0 ? found : index;
     }
 
     /// override to handle change of selection
@@ -1622,6 +1736,98 @@ class StringListWidget : ListWidget {
 
 
 
+}
+
+// a string list adapter with a comparator keeps its items sorted, with their ids, icons and states; the list widget
+// follows its selected item when it moves (#179)
+unittest {
+    import std.uni : icmp;
+    auto adapter = new StringListAdapter();
+    scope(exit) destroy(adapter);
+    dstring[] texts() {
+        dstring[] res;
+        foreach (i; 0 .. adapter.itemCount)
+            res ~= adapter.items[i].value;
+        return res;
+    }
+    // unsorted until a comparator is set
+    adapter.add("pear"d).add("Apple"d).add("fig"d);
+    adapter.setItemState(2, State.Selected);
+    adapter.comparator = (a, b) => icmp(a, b);
+    assert(texts == ["Apple"d, "fig"d, "pear"d]);
+    assert(adapter.itemState(1) == (State.Enabled | State.Selected) && adapter.itemState(0) == State.Enabled);
+    // add() inserts at the sorted place, ignoring the index; equal items keep their order
+    adapter.add("banana"d, 0).add("FIG"d).add("zucchini"d, 1).add("apple"d);
+    assert(texts == ["Apple"d, "apple"d, "banana"d, "fig"d, "FIG"d, "pear"d, "zucchini"d]);
+    assert(adapter.itemState(3) & State.Selected);
+    // ids and icons move with their items
+    auto values = [StringListValue(3, "c"d), StringListValue(1, "a"d), StringListValue(2, "b"d)];
+    values[0].iconId = "icon-c";
+    adapter.items = values;
+    assert(texts == ["a"d, "b"d, "c"d] && adapter.itemId(0) == 1 && adapter.itemId(2) == 3);
+    assert(adapter._iconIds == [null, null, "icon-c"]);
+    adapter.items = ["y"d, "x"d];
+    assert(texts == ["x"d, "y"d]);
+    // no comparator: the order of adding again
+    adapter.comparator = null;
+    adapter.add("a"d);
+    assert(texts == ["x"d, "y"d, "a"d]);
+
+    // the list widget follows its selected item, also when an item is inserted before it
+    import dlangui.widgets.styles : useTestTheme;
+    auto _ = useTestTheme();
+    auto list = new ListWidget("list");
+    scope(exit) destroy(list);
+    auto sorted = new StringListAdapter();
+    sorted.comparator = (a, b) => icmp(a, b);
+    sorted.add("b"d).add("d"d);
+    list.adapter = sorted;
+    scope(exit) {
+        list.adapter = null;
+        destroy(sorted);
+    }
+    list.selectItem(1); // "d"
+    sorted.add("c"d).add("a"d);
+    assert(list.selectedItemIndex == 3 && sorted.items[3].value == "d"d);
+    list.selectItem(0);
+    assert(sorted.itemState(3) == State.Enabled && (sorted.itemState(0) & State.Selected));
+    // the cached item widget shows the item now at its index
+    assert((cast(TextWidget)sorted.itemWidget(1)).text == "b"d);
+    sorted.add("aa"d);
+    assert((cast(TextWidget)sorted.itemWidget(1)).text == "aa"d);
+    // remove() keeps the ids and states of the items before the removed one
+    list.selectItem(2); // "b"
+    sorted.remove(4); // "d"
+    assert(list.selectedItemIndex == 2 && (sorted.itemState(2) & State.Selected));
+    assert(sorted.itemState(1) == State.Enabled);
+    // the last item selected, an item before it removed
+    list.selectItem(3); // "c"
+    sorted.remove(0);
+    assert(list.selectedItemIndex == 2 && (sorted.itemState(2) & State.Selected));
+
+    // several items selected (an adapter shared with another list): the list keeps its index
+    sorted.setItemState(0, State.Selected);
+    sorted.add("0"d); // "0" first: the items selected are at 1 and 3
+    assert(list.selectedItemIndex == 2);
+    sorted.resetItemState(1, State.Selected);
+
+    // an adapter that keeps no states: the list keeps its selected index
+    static class StatelessAdapter : ListAdapterBase {
+        override @property int itemCount() const { return 3; }
+    }
+    auto stateless = new StatelessAdapter();
+    scope(exit) destroy(stateless);
+    list.adapter = stateless;
+    list.selectItem(1);
+    stateless.updateViews();
+    assert(list.selectedItemIndex == 1);
+    // another adapter: its states don't move the selection
+    auto other = new StringListAdapter(["x"d, "y"d, "z"d]);
+    scope(exit) destroy(other);
+    other.setItemState(2, State.Selected);
+    list.adapter = other;
+    assert(list.selectedItemIndex == 1);
+    list.adapter = sorted;
 }
 
 // a left or a right button press focuses the list and selects the item under the pointer, the right one before the
