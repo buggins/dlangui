@@ -849,8 +849,9 @@ final class Setting {
                 return null;
             case OBJECT:
                 int[string] res;
-                foreach(key, value; _store.map.map)
-                    res[key] = cast(int)this[value].integer;
+                if (_store.map) // no map: an empty object (#1446)
+                    foreach(key, value; _store.map.map)
+                        res[key] = cast(int)this[value].integer;
                 return res;
         }
     }
@@ -877,8 +878,9 @@ final class Setting {
                 return null;
             case OBJECT:
                 Setting[string] res;
-                foreach(key, value; _store.map.map)
-                    res[key] = this[value];
+                if (_store.map) // no map: an empty object (#1446)
+                    foreach(key, value; _store.map.map)
+                        res[key] = this[value];
                 return res;
         }
     }
@@ -892,6 +894,7 @@ final class Setting {
     }
 
     // opApply/opApplyReverse call the foreach body through a delegate type without attributes: @system
+    // an object gets its map with its first item: none for an empty one (#1446)
 
     /// to iterate using foreach
     int opApply(int delegate(ref Setting)dg) @system {
@@ -902,7 +905,7 @@ final class Setting {
                 if (result)
                     break;
             }
-        } else if (_type == SettingType.OBJECT) {
+        } else if (_type == SettingType.OBJECT && _store.map) {
             for(int i = 0; i < _store.map.list.length; i++) {
                 result = dg(_store.map.list[i]);
                 if (result)
@@ -915,7 +918,7 @@ final class Setting {
     /// to iterate over OBJECT using foreach(key, value; map)
     int opApply(int delegate(ref string, ref Setting)dg) @system {
         int result = 0;
-        if (_type == SettingType.OBJECT) {
+        if (_type == SettingType.OBJECT && _store.map) {
             for(int i = 0; i < _store.map.list.length; i++) {
                 string key = _store.map.keyByIndex(i);
                 result = dg(key, _store.map.list[i]);
@@ -935,7 +938,7 @@ final class Setting {
                 if (result)
                     break;
             }
-        } else if (_type == SettingType.OBJECT) {
+        } else if (_type == SettingType.OBJECT && _store.map) {
             for(int i = cast(int)_store.map.list.length - 1; i >= 0; i--) {
                 result = dg(_store.map.list[i]);
                 if (result)
@@ -2688,6 +2691,34 @@ final class Setting {
     assert(errorOf("a \"1\"\n\0b \"2\"\n", true).canFind("unexpected text after the end of the value"));
     assert(errorOf("a \"1\"\n} b \"2\"\n", true).canFind("unexpected }"));
     assert(errorOf("a \"1\"\nb {\n c \"2\"\n}\n// c\n", true) is null);
+}
+
+// an empty object has no map: iterating it finds nothing (#1446)
+unittest {
+    auto parsed = new Setting();
+    parsed.parseJSON(`{"empty": {}}`);
+    auto cleared = new Setting();
+    cleared.clear(SettingType.OBJECT);
+    auto created = new Setting();
+    Setting[] empties = [parsed["empty"], cleared, created.objectByPath("a.b", true)];
+    foreach (e; empties) {
+        assert(e && e.isObject && e.length == 0);
+        size_t count;
+        foreach (ref Setting v; e)
+            count++;
+        foreach (string key, ref Setting v; e)
+            count++;
+        foreach_reverse (ref Setting v; e)
+            count++;
+        assert(count == 0);
+        assert(e.map.length == 0 && e.intMap.length == 0);
+    }
+    // after its first item it is iterated as before
+    cleared["x"] = new Setting(1L);
+    size_t count;
+    foreach (string key, ref Setting v; cleared)
+        count += key == "x" && v.integer == 1;
+    assert(count == 1 && cleared.intMap == ["x": 1]);
 }
 
 // SettingsFile: save and load through a file
