@@ -334,6 +334,43 @@ class SDLWindow : Window {
     // reports un-maximizing before iconifying leaves normal here
     private WindowState _stateBeforeMinimized = WindowState.normal;
 
+    /// Linux: a normal request (restoreWindow()) for a window minimized from the normal state gets the rectangle it
+    /// had when SDL reports the window back (finishNormalRestore()), with the size and position requested since
+    /// (#1263); set at once, SDL reports a wrong position for an unchanged one on openbox. A request the window
+    /// manager ignores stays pending until the window comes back, a normal request finds it back (restoreForModal()
+    /// when it comes back) or another state is requested
+    private bool _restoreRectPending;
+    /// ditto
+    private Rect _restoreRect;
+
+    /// called when SDL reports the window maximized or restored: the rectangle of a pending normal request, unless
+    /// the window came back maximized or fullscreen (#1263)
+    private void finishNormalRestore() {
+        if (!_restoreRectPending)
+            return;
+        immutable uint sdlFlags = SDL_GetWindowFlags(_win);
+        if (sdlFlags & SDL_WINDOW_MINIMIZED)
+            return; // not back yet
+        _restoreRectPending = false;
+        if (sdlFlags & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN))
+            return;
+        // only what differs: SDL also reports a wrong position after an unchanged one is set right after the restore
+        int x, y, w, h;
+        SDL_GetWindowPosition(_win, &x, &y);
+        SDL_GetWindowSize(_win, &w, &h);
+        Rect change = RECT_VALUE_IS_NOT_SET;
+        if (_restoreRect.left != x || _restoreRect.top != y) {
+            change.left = _restoreRect.left;
+            change.top = _restoreRect.top;
+        }
+        if (_restoreRect.right != w || _restoreRect.bottom != h) {
+            change.right = _restoreRect.right;
+            change.bottom = _restoreRect.bottom;
+        }
+        if (change != RECT_VALUE_IS_NOT_SET)
+            setWindowState(WindowState.unspecified, false, change);
+    }
+
     /// shows a window again with its modal parent or child: restored and activated; a maximized or fullscreen one
     /// keeps its state (SDL_RestoreWindow() brings a minimized fullscreen window back fullscreen), while
     /// restoreWindow() would make it normal (#1201); also one minimized while maximized: SDL clears
@@ -343,6 +380,7 @@ class SDLWindow : Window {
         bool maximized = _windowState == WindowState.maximized
             || (_windowState == WindowState.minimized && _stateBeforeMinimized == WindowState.maximized);
         if (maximized || (sdlFlags & SDL_WINDOW_FULLSCREEN)) {
+            _restoreRectPending = false; // it keeps its state (#1263)
             if (sdlFlags & SDL_WINDOW_MINIMIZED)
                 SDL_RestoreWindow(_win);
             activateWindow();
@@ -802,6 +840,9 @@ class SDLWindow : Window {
             return false;
 
         bool res = false;
+        // another state requested: no rectangle when a pending normal request finishes (#1263)
+        if (newState != WindowState.unspecified && newState != WindowState.normal)
+            _restoreRectPending = false;
 
         // change state
         switch(newState) {
@@ -854,8 +895,9 @@ class SDLWindow : Window {
                 if (_windowState != WindowState.normal) {
                     SDL_RestoreWindow(_win);
                     version(linux) {
-                        // On linux with Cinnamon desktop, changing window state from for example minimized reset windows size
-                        // and/or position to values from create window (last tested on Cinamon 3.4.6 with SDL 2.0.4)
+                        // On linux with Cinnamon desktop, changing window state from for example minimized
+                        // reset windows size and/or position to values from create window (last tested on
+                        // Cinamon 3.4.6 with SDL 2.0.4)
                         //
                         // Steps to reproduce:
                         // Need app with two windows - dlangide for example.
@@ -867,15 +909,31 @@ class SDLWindow : Window {
                         // 6. Restore window clicking on taskbar
                         // 7. The first main window has old position/size
                         // Xfce works OK without this fix
-                        // The rectangle of the normal state when the window leaves maximized or fullscreen (windowRect
-                        // is that one, which this made the normal one, #1200, #1201); from minimized the rectangle it
-                        // had, as SDL may bring it back maximized
-                        Rect normal = (sdlFlags & SDL_WINDOW_MINIMIZED) ? _windowRect : normalWindowRect;
-                        if (newWindowRect.bottom == int.min && newWindowRect.right == int.min)
-                            SDL_SetWindowSize(_win, normal.right, normal.bottom);
+                        if (sdlFlags & SDL_WINDOW_MINIMIZED) {
+                            // the rectangle it had, with sizes and positions requested while minimized, when SDL
+                            // reports the window back (finishNormalRestore(), #1263); only from the normal state: a
+                            // window minimized while maximized comes back maximized (#1217), and one minimized while
+                            // fullscreen had the screen's
+                            if (!_restoreRectPending && _stateBeforeMinimized == WindowState.normal) {
+                                _restoreRectPending = true;
+                                _restoreRect = _windowRect;
+                            }
+                        } else if (_restoreRectPending
+                                && !(sdlFlags & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN))) {
+                            // back from minimized (restoreForModal() when SDL reports it back): the pending rectangle
+                            finishNormalRestore();
+                        } else {
+                            _restoreRectPending = false;
+                            // The rectangle of the normal state when the window leaves maximized or fullscreen
+                            // (windowRect is that one, which this made the normal one, #1200, #1201); from
+                            // minimized: above
+                            Rect normal = normalWindowRect;
+                            if (newWindowRect.bottom == int.min && newWindowRect.right == int.min)
+                                SDL_SetWindowSize(_win, normal.right, normal.bottom);
 
-                        if (newWindowRect.top == int.min && newWindowRect.left == int.min)
-                            SDL_SetWindowPosition(_win, normal.left, normal.top);
+                            if (newWindowRect.top == int.min && newWindowRect.left == int.min)
+                                SDL_SetWindowPosition(_win, normal.left, normal.top);
+                        }
                     }
                 }
                 res = true;
@@ -891,6 +949,8 @@ class SDLWindow : Window {
                 && !(SDL_GetWindowFlags(_win) & SDL_WINDOW_FULLSCREEN)) {
             bool positionSet = newWindowRect.top != int.min && newWindowRect.left != int.min;
             bool sizeSet = newWindowRect.bottom != int.min && newWindowRect.right != int.min;
+            immutable bool positionGiven = positionSet;
+            immutable bool sizeGiven = sizeSet;
             if (positionSet || sizeSet) {
                 int curX, curY, curW, curH;
                 SDL_GetWindowPosition(_win, &curX, &curY);
@@ -905,11 +965,28 @@ class SDLWindow : Window {
                     fitIntoWorkArea(x, y, w, h);
                 positionSet = positionSet || x != curX || y != curY;
                 sizeSet = sizeSet || w != curW || h != curH;
-                if (positionSet) {
+                // a pending normal request applies the requested ones again when the window comes back, fitted with
+                // the rest of its rectangle (#1263)
+                if (_restoreRectPending) {
+                    if (positionGiven) {
+                        _restoreRect.left = newWindowRect.left;
+                        _restoreRect.top = newWindowRect.top;
+                    }
+                    if (sizeGiven) {
+                        _restoreRect.right = newWindowRect.right;
+                        _restoreRect.bottom = newWindowRect.bottom;
+                    }
+                    if (!(_flags & WindowFlag.Fullscreen))
+                        fitIntoWorkArea(_restoreRect.left, _restoreRect.top, _restoreRect.right, _restoreRect.bottom);
+                }
+                // not an unchanged one for an iconified window: SDL then reports a wrong position (openbox, #1263)
+                bool minimized = false;
+                version(linux) minimized = (SDL_GetWindowFlags(_win) & SDL_WINDOW_MINIMIZED) != 0;
+                if (positionSet && (!minimized || x != curX || y != curY)) {
                     SDL_SetWindowPosition(_win, x, y);
                     startPositionCheck(Point(x, y));
                 }
-                if (sizeSet)
+                if (sizeSet && (!minimized || w != curW || h != curH))
                     SDL_SetWindowSize(_win, w, h);
                 newWindowRect = Rect(positionSet ? x : int.min, positionSet ? y : int.min, sizeSet ? w : int.min, sizeSet ? h : int.min);
                 rectChanged = true;
@@ -2013,6 +2090,7 @@ class SDLPlatform : Platform {
                                         w.handleWindowStateChange(state);
                                 }
                                 _windowsMinimized = false;
+                                w.finishNormalRestore();
                                 break;
                             case SDL_WINDOWEVENT_RESTORED:
                                 debug(DebugSDL) Log.d("SDL_WINDOWEVENT_RESTORED - ", w.windowCaption);
@@ -2028,6 +2106,7 @@ class SDLPlatform : Platform {
                                         w.handleWindowStateChange(state);
                                 }
 
+                                w.finishNormalRestore();
                                 if (w.hasVisibleModalChild())
                                     w.restoreModalChilds();
                                 version(linux) { //not sure if needed on Windows or OSX. Also need to check on FreeBSD
