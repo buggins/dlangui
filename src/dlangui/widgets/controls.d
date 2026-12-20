@@ -632,11 +632,145 @@ class CheckBox : ImageTextButton {
             _label.styleId = STYLE_CHECKBOX_LABEL;
         checkable = true;
     }
-    // called to process click and notify listeners
+
+    /**
+        The third, "partly checked" state, drawn as a dash: e.g. for a box that checks a group of items of which only
+        some are checked. Set by the app, or by a click with tristate. The three states exclude each other: setting it
+        unchecks the box, and setting checked clears it; a click on an indeterminate box checks it (#254).
+     */
+    @property bool indeterminate() {
+        return (state & State.Indeterminate) != 0;
+    }
+    /// ditto
+    @property CheckBox indeterminate(bool flg) {
+        // both at once: listeners of either change see the final state
+        state = flg ? (state & ~State.Checked) | State.Indeterminate : state & ~State.Indeterminate;
+        return this;
+    }
+
+    /// checked; setting it clears indeterminate
+    override @property bool checked() {
+        return super.checked;
+    }
+    /// ditto
+    override @property Widget checked(bool flg) {
+        // both at once: listeners of either change see the final state
+        state = (state & ~(State.Checked | State.Indeterminate)) | (flg ? State.Checked : 0);
+        return this;
+    }
+
+    protected bool _tristate;
+    /// clicks cycle through unchecked, indeterminate and checked; without it, an indeterminate box can only be set by
+    /// the app (#254)
+    @property bool tristate() const {
+        return _tristate;
+    }
+    /// ditto
+    @property CheckBox tristate(bool flg) {
+        _tristate = flg;
+        return this;
+    }
+
+    /// indeterminate changed (#254); checkChange tells about checked
+    Signal!OnCheckHandler indeterminateChange;
+
+    override protected void handleIndeterminateChange(bool indeterminate) {
+        super.handleIndeterminateChange(indeterminate);
+        indeterminateChange(this, indeterminate);
+    }
+
+    /// set bool property value, for ML loaders
+    mixin(generatePropertySettersMethodOverride("setBoolProperty", "bool",
+          "indeterminate", "tristate"));
+
+    // called to process click and notify listeners: unchecked -> (indeterminate with tristate) -> checked -> unchecked
     override protected bool handleClick() {
-        checked = !checked;
+        if (!indeterminate && !checked && _tristate)
+            indeterminate = true;
+        else
+            checked = !checked || indeterminate;
         return super.handleClick();
     }
+}
+
+// the indeterminate state of a check box: set by the app or by a click with tristate, cleared by a click and by
+// setting checked; listeners see the final state (#254)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    auto _ = useTestTheme();
+    auto box = new CheckBox("box", "Box"d);
+    scope(exit) destroy(box);
+    string[] events;
+    box.checkChange = delegate(Widget w, bool checked) {
+        import std.format : format;
+        events ~= format("checked=%s ind=%s", checked, (cast(CheckBox)w).indeterminate);
+        return true;
+    };
+    box.indeterminateChange = delegate(Widget w, bool indeterminate) {
+        import std.format : format;
+        events ~= format("ind=%s checked=%s", indeterminate, w.checked);
+        return true;
+    };
+    assert(!box.indeterminate && !box.checked && !box.tristate);
+    box.indeterminate = true;
+    assert(box.indeterminate && (box.state & State.Indeterminate) && !box.checked);
+    assert(events == ["ind=true checked=false"]);
+    // a click checks it
+    events = null;
+    box.handleClick();
+    assert(box.checked && !box.indeterminate);
+    assert(events == ["checked=true ind=false", "ind=false checked=true"]);
+    // without tristate, clicks only toggle checked
+    events = null;
+    box.handleClick();
+    box.handleClick();
+    assert(box.checked && !box.indeterminate && events == ["checked=false ind=false", "checked=true ind=false"]);
+    // setting indeterminate unchecks the box, setting checked clears indeterminate
+    events = null;
+    box.indeterminate = true;
+    assert(!box.checked && box.indeterminate && events == ["checked=false ind=true", "ind=true checked=false"]);
+    events = null;
+    box.checked = true;
+    assert(box.checked && !box.indeterminate && events == ["checked=true ind=false", "ind=false checked=true"]);
+    // tristate: unchecked -> indeterminate -> checked -> unchecked
+    assert(box.setBoolProperty("tristate", true) && box.tristate);
+    box.checked = false;
+    bool[2][] seen;
+    foreach (i; 0 .. 4) {
+        box.handleClick();
+        seen ~= [box.indeterminate, box.checked];
+    }
+    assert(seen == [[true, false], [false, true], [false, false], [true, false]]);
+    // DML
+    assert(box.setBoolProperty("indeterminate", false) && !box.indeterminate);
+    // a check change listener that sets indeterminate again: the last indeterminate change reported is the final one
+    box.indeterminate = true;
+    box.checkChange = delegate(Widget w, bool checked) {
+        if (checked)
+            (cast(CheckBox)w).indeterminate = true;
+        return true;
+    };
+    bool[] reported;
+    box.indeterminateChange = delegate(Widget w, bool indeterminate) {
+        reported ~= indeterminate;
+        return true;
+    };
+    box.handleClick();
+    assert(box.indeterminate && !box.checked && reported == [true]);
+    // ... and back: each change reported once
+    bool once;
+    box.checkChange = delegate(Widget w, bool checked) {
+        auto b = cast(CheckBox)w;
+        if (checked && !once) {
+            once = true;
+            b.indeterminate = true;
+            b.checked = true;
+        }
+        return true;
+    };
+    reported = null;
+    box.handleClick();
+    assert(box.checked && !box.indeterminate && reported == [true, false]);
 }
 
 /// radio button

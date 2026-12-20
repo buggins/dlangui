@@ -148,6 +148,14 @@ res/arrow_right_down_black.16x16.svg
 res/arrow_right_down_black_dark.16x16.svg
 res/arrow_right_hollow.16x16.svg
 res/arrow_right_hollow_dark.16x16.svg
+res/btn_check_indeterminate.20x20.svg
+res/btn_check_indeterminate_dark.20x20.svg
+res/btn_check_indeterminate_disabled.20x20.svg
+res/btn_check_indeterminate_disabled_dark.20x20.svg
+res/btn_check_indeterminate_focused.20x20.svg
+res/btn_check_indeterminate_focused_dark.20x20.svg
+res/btn_check_indeterminate_pressed.20x20.svg
+res/btn_check_indeterminate_pressed_dark.20x20.svg
 res/btn_check_off.20x20.svg
 res/btn_check_off_dark.20x20.svg
 res/btn_check_off_disabled.20x20.svg

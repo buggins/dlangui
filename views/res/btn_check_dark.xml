@@ -3,6 +3,9 @@
 
     <!-- Enabled states -->
         
+    <item android:state_indeterminate="true" android:state_pressed="true"
+          android:state_enabled="true"
+          android:drawable="@drawable/btn_check_indeterminate_pressed_dark" />
     <item android:state_checked="true" android:state_pressed="true"
           android:state_enabled="true"
           android:drawable="@drawable/btn_check_on_pressed_dark" />
@@ -10,6 +13,9 @@
           android:state_enabled="true"
           android:drawable="@drawable/btn_check_off_pressed_dark" />
 
+    <item android:state_indeterminate="true" android:state_focused="true"
+          android:state_enabled="true"
+          android:drawable="@drawable/btn_check_indeterminate_focused_dark" />
     <item android:state_checked="true" android:state_focused="true"
           android:state_enabled="true"
           android:drawable="@drawable/btn_check_on_focused_dark" />
@@ -18,6 +24,9 @@
           android:drawable="@drawable/btn_check_off_focused_dark" />
 
     <!-- hovered: no focus ring for a checked item (the label shows hover; the ring marks keyboard focus) -->
+    <item android:state_indeterminate="true" android:state_hovered="true"
+          android:state_enabled="true"
+          android:drawable="@drawable/btn_check_indeterminate_dark" />
     <item android:state_checked="true" android:state_hovered="true"
           android:state_enabled="true"
           android:drawable="@drawable/btn_check_on_dark" />
@@ -25,6 +34,9 @@
           android:state_enabled="true"
           android:drawable="@drawable/btn_check_off_focused_dark" />
 
+    <item android:state_indeterminate="true"
+          android:state_enabled="true"
+          android:drawable="@drawable/btn_check_indeterminate_dark" />
     <item android:state_checked="false"
           android:state_enabled="true"
           android:drawable="@drawable/btn_check_off_dark" />
@@ -35,6 +47,8 @@
 
     <!-- Disabled states -->
 
+    <item android:state_indeterminate="true"
+          android:drawable="@drawable/btn_check_indeterminate_disabled_dark" />
     <item android:state_checked="true" 
           android:drawable="@drawable/btn_check_on_disabled_dark" />
     <item android:state_checked="false"
