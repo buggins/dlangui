@@ -207,9 +207,10 @@ There are no GUI or integration tests. Testing tips:
     OS/GL handles or logs (struct field destructors run even after an early return: Ref, ObjectList, font lists).
     Freeing own malloc memory is fine. `Ref` doesn't release in a GC finalizer: a shared object (cached font,
     drawable) referenced by a leaked one stays alive and is reported too; fix the first reported leak. A unittest that
-    leaks on purpose uses a thread (no stack refers to the objects after join), collects first, and saves/restores
-    the counters (`muteLeakReports()`/`restoreLeakReportCounters()`) so later leaks are still named. In `dub test`
-    (no log file) the leak reports go to stderr.
+    leaks on purpose uses a thread (no stack refers to the objects after join) and test subclasses whose names
+    contain `quietLeakClassMarker` (logger.d): their reports are counted in `quietLeaks` and not written, also when
+    a conservative scan keeps a few alive until after the test; don't assert an exact count of finalized objects
+    (#1452). In `dub test` (no log file) the leak reports go to stderr.
 - Console checks (tmux): console apps log to `ui.log` in their working directory, not stderr. Leak checks need a
   normal exit (dmledit: click File, then Exit; helloworld: its Cancel button), not `tmux kill-session`. Ctrl+H
   arrives as Backspace and there is no CSI-u parsing: open panels through a temporary hook in the example

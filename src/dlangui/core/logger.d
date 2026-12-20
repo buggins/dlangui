@@ -400,6 +400,10 @@ bool inGCFinalizer() nothrow @nogc @safe {
 bool destroyedByGC(string className, string id = null) nothrow @trusted { // @trusted: __gshared counters only
     if (!inGCFinalizer())
         return false;
+    version (unittest) if (containsMarker(className, quietLeakClassMarker)) {
+        quietLeaks++;
+        return true;
+    }
     _resourcesDestroyedByGC++;
     reportLimited(_resourceReports, "Resource leak: destroyed by the GC, not explicitly: ", className,
         id.length ? id : null);
@@ -420,20 +424,22 @@ private __gshared size_t _resourceReports;
 private __gshared size_t _logCallsInGCFinalizer;
 
 version (unittest) {
-    /// leak counters, saved by a test that leaks on purpose (muting the reports) and restored after it: later leaks
-    /// are still counted and named (#975)
-    package(dlangui) struct LeakReportCounters {
-        size_t destroyed;
-        size_t reports;
-    }
-    package(dlangui) LeakReportCounters muteLeakReports() nothrow @nogc @trusted { // __gshared counters only
-        auto saved = LeakReportCounters(_resourcesDestroyedByGC, _resourceReports);
-        _resourceReports = size_t.max / 2; // past the limit: nothing written
-        return saved;
-    }
-    package(dlangui) void restoreLeakReportCounters(LeakReportCounters saved) nothrow @nogc @trusted { // same
-        _resourcesDestroyedByGC = saved.destroyed;
-        _resourceReports = saved.reports;
+    /++
+        For a unittest that leaks on purpose: destroyedByGC() of an object whose class name contains this marker
+        counts it in quietLeaks and writes nothing. Never reset: a conservative scan can keep a few such objects
+        alive until a later collection, after the test (#1452).
+    +/
+    package(dlangui) __gshared string quietLeakClassMarker;
+    /// ditto
+    package(dlangui) __gshared size_t quietLeaks;
+
+    private bool containsMarker(string s, string marker) nothrow @nogc @safe {
+        if (!marker.length || marker.length > s.length)
+            return false;
+        foreach (i; 0 .. s.length - marker.length + 1)
+            if (s[i .. i + marker.length] == marker)
+                return true;
+        return false;
     }
 
     // dub test: report objects holding resources the unittests didn't destroy (#975)

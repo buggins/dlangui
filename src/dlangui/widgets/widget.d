@@ -2282,37 +2282,55 @@ __gshared bool TOUCH_MODE = false;
 // widgets left to the GC: reported as leaks, their finalizers touch nothing else (children, Refs: the objects may
 // be finalized already) (#975)
 unittest {
+    import core.atomic : atomicLoad, atomicOp;
     import core.memory : GC;
     import core.thread : Thread;
-    import dlangui.core.logger : muteLeakReports, resourcesDestroyedByGC, restoreLeakReportCounters;
+    import dlangui.core.logger : quietLeakClassMarker, quietLeaks;
     import dlangui.widgets.styles : useTestTheme;
     import dlangui.widgets.controls : ImageWidget;
     import dlangui.graphics.resources : DrawableRef, SolidFillDrawable;
+    // this test's objects count their finalizations, and their leak reports are counted quietly: other tests'
+    // leftovers don't count, and objects finalized after the test write nothing (#1452)
+    static shared size_t finalized;
+    static class GcLeakTestGroup : WidgetGroup {
+        this() { super("gc-leak-test"); }
+        ~this() { atomicOp!"+="(finalized, 1); }
+    }
+    static class GcLeakTestImage : ImageWidget {
+        this() { super("gc-leak-test-child"); }
+        ~this() { atomicOp!"+="(finalized, 1); }
+    }
+    static class GcLeakTestDrawable : SolidFillDrawable {
+        this() { super(0x123456); }
+        ~this() { atomicOp!"+="(finalized, 1); }
+    }
     auto _ = useTestTheme();
-    GC.collect(); // leftovers of other tests are not counted below
-    immutable saved = muteLeakReports();
-    scope(exit) restoreLeakReportCounters(saved);
-    immutable size_t before = resourcesDestroyedByGC;
+    quietLeakClassMarker = "GcLeakTest";
+    immutable size_t quietBefore = quietLeaks;
     immutable int widgets = Widget.instanceCount;
-    // created by a thread that ends: no stack refers to them, the collection finalizes all of them
+    // created by a thread that ends: no stack refers to them, the collection finalizes them
     auto t = new Thread({
         foreach (i; 0 .. 50) {
-            auto group = new WidgetGroup("gc-leak-test");
-            auto image = new ImageWidget("gc-leak-test-child");
-            image.drawable = DrawableRef(new SolidFillDrawable(0x123456));
+            auto group = new GcLeakTestGroup();
+            auto image = new GcLeakTestImage();
+            image.drawable = DrawableRef(new GcLeakTestDrawable());
             group.addChild(image);
         }
     });
     t.start();
     t.join();
     // DMD 2.114: one collection finalized 147 of them, the next one the rest
-    foreach (i; 0 .. 3) {
+    foreach (i; 0 .. 5) {
         GC.collect();
-        if (resourcesDestroyedByGC - before >= 150)
+        if (atomicLoad(finalized) >= 150)
             break;
     }
-    assert(resourcesDestroyedByGC - before == 150); // groups, image widgets, drawables
-    assert(Widget.instanceCount == widgets + 100); // still counted: leaks
+    // groups, image widgets, drawables: the GC scans conservatively, a stale value in a register, on a stack or in a
+    // reused block can keep a few of them alive, which made an exact count fail on macOS (#1452)
+    immutable size_t own = atomicLoad(finalized);
+    assert(own > 0);
+    assert(quietLeaks - quietBefore == own); // each went through destroyedByGC()
+    assert(Widget.instanceCount == widgets + 100); // still counted: leaks, also the ones still alive
 }
 
 // State.WindowFocused comes from the focus group: a child that changes other flags while its group has the window
