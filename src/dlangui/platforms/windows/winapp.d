@@ -1650,6 +1650,9 @@ class Win32Window : Window {
     /// true if the app handled the last WM_SYSKEYDOWN: the WM_SYSCHAR that TranslateMessage makes of the same key
     /// doesn't go to DefWindowProc, which would look for it in the window's native menu and beep (#1239)
     protected bool _sysKeyDownHandled;
+    /// the key code of the last WM_SYSKEYDOWN (0 after other key messages): onSysChar() tries an ASCII letter only if
+    /// that key wasn't tried as one (#1254)
+    protected uint _sysKeyDownVk;
 
     protected void updateKeyFlags(KeyAction action, KeyFlag flag, uint preserveFlag) {
         if (action == KeyAction.KeyDown)
@@ -1774,6 +1777,25 @@ class Win32Window : Window {
         assert(!isSysCharHotkey(0xD83D) && !isSysCharHotkey('§'));
     }
 
+    /// the characters of WM_SYSCHAR that onSysChar() tries as hotkeys: those of isSysCharHotkey(), and ASCII letters
+    /// of keys other than VK_A..VK_Z, which weren't tried as key codes, e.g. "i" on the Turkish Q layout, whose key
+    /// is VK_OEM_7 (#1254); keyDownVk: the key of the WM_SYSKEYDOWN before, 0 if none (then not tried, as before)
+    static bool isSysCharHotkey(dchar ch, uint keyDownVk) {
+        import std.ascii : isAlpha;
+        if (ch < 0x80 && isAlpha(ch))
+            return keyDownVk != 0 && (keyDownVk < 'A' || keyDownVk > 'Z');
+        return isSysCharHotkey(ch);
+    }
+
+    unittest {
+        enum VK_OEM_7 = 0xDE;
+        assert(isSysCharHotkey('i', VK_OEM_7) && isSysCharHotkey('I', VK_OEM_7)); // Turkish Q: the "i" key
+        assert(!isSysCharHotkey('i', 0)); // no key before
+        assert(!isSysCharHotkey('i', 'I') && !isSysCharHotkey('a', 'Q')); // tried as keys (AZERTY's "a" is VK_Q)
+        assert(isSysCharHotkey('ф', 'A') && isSysCharHotkey('ı', 'I')); // letters outside ASCII, as before
+        assert(!isSysCharHotkey('1', VK_OEM_7) && !isSysCharHotkey('.', VK_OEM_7) && !isSysCharHotkey(' ', 0));
+    }
+
     /// the character of letter key vk (VK_A..VK_Z, the keys MainMenu also matches by key code) with scan code
     /// scancode in the thread's keyboard layout, without modifiers; 0 for other keys, a dead key or no character (#1245)
     static dchar layoutLetterKeyChar(uint vk, uint scancode) {
@@ -1800,14 +1822,18 @@ class Win32Window : Window {
         return count == 1 ? cast(dchar)buf[0] : 0;
     }
 
-    /// the character of an Alt+key that no widget took as a key (WM_SYSCHAR): tried as a hotkey of widgets with
-    /// wantsKeyTracking (MainMenu), e.g. Alt+Ф for "&Файл", whose key arrives as KEY_A; never typed into the
-    /// focused widget (#1240)
+    /// the character of an Alt+key that no widget took as a key (WM_SYSCHAR): tried as a hotkey of an open popup menu,
+    /// then of widgets with wantsKeyTracking (MainMenu), e.g. Alt+Ф for "&Файл", whose key arrives as KEY_A; never
+    /// typed into another focused widget (#1240, #1254)
     protected bool onSysChar(dchar ch) {
-        if (!isSysCharHotkey(ch))
+        if (!isSysCharHotkey(ch, _sysKeyDownVk))
             return false;
+        import dlangui.widgets.menu : PopupMenu;
         dchar[1] text = [ch];
-        bool res = dispatchKeyTrackingEvent(new KeyEvent(KeyAction.Text, 0, _keyFlags | KeyFlag.Alt, text.idup));
+        auto event = new KeyEvent(KeyAction.Text, 0, _keyFlags | KeyFlag.Alt, text.idup);
+        // an open popup menu first, as for a KeyDown: the letter of one of its items. The KeyDown of a key outside
+        // VK_A..VK_Z carries no letter, e.g. "i" on the Turkish Q layout (#1254)
+        bool res = cast(PopupMenu)focusedWidget ? dispatchKeyEvent(event) : dispatchKeyTrackingEvent(event);
         if (res)
             update();
         return res;
@@ -2507,6 +2533,7 @@ LRESULT WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
                 bool handled = window.onKey(message == WM_KEYDOWN || message == WM_SYSKEYDOWN ? KeyAction.KeyDown : KeyAction.KeyUp, cast(uint)new_vk, repeatCount, layoutChar, message == WM_SYSKEYUP || message == WM_SYSKEYDOWN);
                 // set by every key message: only the WM_SYSCHAR right after a handled WM_SYSKEYDOWN is dropped
                 window._sysKeyDownHandled = message == WM_SYSKEYDOWN && handled;
+                window._sysKeyDownVk = message == WM_SYSKEYDOWN ? cast(uint)vk : 0;
                 if (handled)
                     return 0; // processed
             }
@@ -2518,6 +2545,7 @@ LRESULT WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
             if (window !is null) {
                 bool keyHandled = window._sysKeyDownHandled;
                 window._sysKeyDownHandled = false;
+                scope(exit) window._sysKeyDownVk = 0;
                 if (wParam != ' ' && (keyHandled || window.onSysChar(cast(dchar)wParam)))
                     return 0;
             }
