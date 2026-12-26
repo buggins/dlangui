@@ -496,9 +496,12 @@ class TabControl : WidgetGroupDefaultDrawing {
         }
     }
 
-    /// change name and id of tab
+    /// change name and id of tab; the selected tab stays selected, under its new id (#1462). Only the tab: its page in a
+    /// TabHost needs the same id (TabWidget.renameTab sets it)
     void renameTab(int index, string id, dstring name) {
         _items[index].text = name;
+        if (_items[index].id.equal(_selectedTabId))
+            _selectedTabId = id;
         _items[index].id = id;
         for (int i = 0; i < _children.count; i++) {
             TabItemWidget widget = cast (TabItemWidget)_children[i];
@@ -1086,8 +1089,13 @@ class TabWidget : VerticalLayout, TabHandler, TabCloseHandler {
         _tabControl.renameTab(index, name);
     }
 
-    /// change name of tab
+    /// change name and id of tab; its content widget gets the same id. No other tab may have that id
     void renameTab(int index, string id, dstring name) {
+        immutable int existing = _tabControl.tabIndex(id);
+        assert(existing < 0 || existing == index, "duplicate ID for tab");
+        Widget page = _tabHost ? _tabHost.tabBody(_tabControl.tab(index).id) : null;
+        if (page)
+            page.id = id;
         _tabControl.renameTab(index, id, name);
     }
 
@@ -1235,4 +1243,33 @@ unittest {
     assert(t.tabHost is null && t.tabControl !is null);
     t.addChild(new Widget("plain"));
     assert(t.childCount == 2 && t.child(1).id == "plain");
+}
+
+// the selected tab gets a new id, like DlangIDE's Save As (#1462)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    auto _ = useTestTheme();
+    auto t = new TabWidget("tabs");
+    scope(exit) destroy(t);
+    Widget first = new Widget("a");
+    Widget second = new Widget("b");
+    t.addTab(first, "a"d);
+    t.addTab(second, "b"d);
+    t.selectTab("a");
+    assert(t.selectedTabBody is first);
+    void rename(Widget page, string id) {
+        t.renameTab(t.tabIndex(page.id), id, "renamed"d);
+        assert(page.id == id && t.tabBody(id) is page);
+    }
+    rename(first, "c");
+    assert(t.selectedTabId == "c" && t.selectedTabBody is first && t.selectedTab.id == "c");
+    // a new tab with the old id can be selected
+    Widget again = new Widget("a");
+    t.addTab(again, "a"d);
+    t.selectTab("a");
+    assert(t.selectedTabBody is again);
+    assert(again.visibility == Visibility.Visible && first.visibility != Visibility.Visible);
+    // another tab renamed: the selection stays
+    rename(second, "d");
+    assert(t.selectedTabId == "a" && t.selectedTabBody is again);
 }
