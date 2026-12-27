@@ -208,8 +208,10 @@ class TextWidget : Widget {
             w = MAX_WIDTH_UNSPECIFIED;
         else {
             w = parentWidth - margins.left - margins.right - padding.left - padding.right;
-            if (maxWidth > 0 && maxWidth < w)
-                w = maxWidth - padding.left - padding.right;
+            // maxWidth includes the margins, as in measuredContent() (#1461)
+            immutable int maxTextWidth = maxWidth - margins.left - margins.right - padding.left - padding.right;
+            if (maxWidth > 0 && maxTextWidth > 0 && maxTextWidth < w)
+                w = maxTextWidth;
         }
         uint flags = textFlags;
 
@@ -223,6 +225,10 @@ class TextWidget : Widget {
             } else {
                 SimpleTextFormatter fmt;
                 sz = fmt.format(text, font, maxLines, w, 4, 0, flags, ell);
+                // drawn in the measured width, a line can break at another place (before a word longer than a line),
+                // which can need one line more: then take the whole width
+                if (fmt._lines.length > 1 && sz.x < w && fmt.format(text, font, maxLines, sz.x, 4, 0, flags, ell).y != sz.y)
+                    sz.x = w;
             }
             // it's not very correct, but in such simple widget it doesn't make issues
             measuredContent(SIZE_UNSPECIFIED, SIZE_UNSPECIFIED, sz.x, sz.y);
@@ -932,3 +938,44 @@ class CanvasWidget : Widget {
 
 //import dlangui.widgets.metadata;
 //mixin(registerWidgets!(Widget, TextWidget, MultilineTextWidget, Button, ImageWidget, ImageButton, ImageCheckButton, ImageTextButton, RadioButton, CheckBox, ScrollBar, HSpacer, VSpacer, CanvasWidget)());
+
+// a text with maxWidth wraps within it, margins and padding included, as message boxes use it (#1461)
+unittest {
+    import dlangui.graphics.fonts : FontFamily, FontManager;
+    import dlangui.widgets.tree : TreeTestFonts;
+    // 10 pixels per character
+    static class WideFont : TreeTestFonts.TestFont {
+        override int measureText(const dchar[] text, ref int[] widths, int maxWidth = MAX_WIDTH_UNSPECIFIED,
+                int tabSize = 4, int tabOffset = 0, uint textFlags = 0) {
+            widths.length = text.length;
+            foreach (i, ref w; widths)
+                w = 10 * (cast(int)i + 1);
+            return cast(int)text.length;
+        }
+    }
+    static class WideFontManager : TreeTestFonts.TestFontManager {
+        override ref FontRef getFont(int size, int weight, bool italic, FontFamily family, string face) {
+            return _fonts.length ? _fonts.get(0) : _fonts.add(new WideFont);
+        }
+    }
+    if (FontManager.instance !is null)
+        return; // the test needs its own font manager
+    FontManager.instance = new WideFontManager;
+    scope(exit) FontManager.instance = null;
+    auto _ = useTestTheme();
+    static Point measured(dstring text, int maxWidth) {
+        auto msg = new MultilineTextWidget("msg", text);
+        scope(exit) destroy(msg);
+        msg.maxLines(0).margins(Rect(7, 7, 7, 7)).padding(Rect(3, 3, 3, 3)).maxWidth(maxWidth);
+        msg.measure(SIZE_UNSPECIFIED, SIZE_UNSPECIFIED);
+        return Point(msg.measuredWidth, msg.measuredHeight);
+    }
+    enum text = "twenty characters ab"d; // 200 pixels, 220 with margins and padding
+    assert(measured(text, 220) == Point(220, 14 + 20)); // it fits
+    assert(measured(text, 219) == Point(170 + 20, 2 * 14 + 20)); // "twenty characters", "ab"
+    assert(measured("twenty\ncharacters"d, 220) == Point(100 + 20, 2 * 14 + 20));
+    // two lines of 300 pixels in 309, but three if drawn in 300: the short word stands alone there
+    dstring longWord = "shortword xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"d;
+    assert(longWord.length == 60);
+    assert(measured(longWord, 309 + 20) == Point(309 + 20, 2 * 14 + 20));
+}
