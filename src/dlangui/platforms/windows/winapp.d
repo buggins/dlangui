@@ -1723,8 +1723,7 @@ class Win32Window : Window {
             //updateKeyFlags((GetKeyState(VK_CONTROL) & 0x8000) != 0 ? KeyAction.KeyDown : KeyAction.KeyUp, KeyFlag.Control);
             //updateKeyFlags((GetKeyState(VK_SHIFT) & 0x8000) != 0 ? KeyAction.KeyDown : KeyAction.KeyUp, KeyFlag.Shift);
             //updateKeyFlags((GetKeyState(VK_MENU) & 0x8000) != 0 ? KeyAction.KeyDown : KeyAction.KeyUp, KeyFlag.Alt);
-            if (keyCode == 0xBF)
-                keyCode = KeyCode.KEY_DIVIDE;
+            keyCode = keyCodeOfVirtualKey(keyCode);
 
             debug(KeyInput) {
                 if (oldFlags != _keyFlags) {
