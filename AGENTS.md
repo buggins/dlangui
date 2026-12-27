@@ -614,6 +614,10 @@ Widget catalog, by module:
 - `core/asyncsocket.d`: thread-backed async client socket that posts events to the UI thread.
 - `core/linestream.d`: encoding-detecting line reader and writer (ASCII, UTF-8, UTF-16 LE/BE, UTF-32 LE/BE).
 - `core/editable.d`: text model behind the editors (undo buffer, marks, line icons, wrapping, syntax support).
+- `core/syntax.d`: `SyntaxSupportBase`, the base class of syntax supports: paired brackets, toggling comments, smart
+  indent. A language adds `updateHighlight()`, its comment characters, and `findComments()` for block comments. Used by
+  `DMLSyntaxSupport` (`dml/dmlhighlight.d`; DML and JSON) and `XMLSyntaxSupport` (`core/xmlsyntax.d`). Protected members
+  are used by DlangIDE's D and Diet highlighters: build DlangIDE when changing them.
 - `core/queue.d`: `BlockingQueue`.
 - `core/math3d.d`: vectors and matrices.
 

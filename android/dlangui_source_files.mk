@@ -34,6 +34,8 @@ $DLANGUI_DIR/src/dlangui/core/logger.d \
 $DLANGUI_DIR/src/dlangui/core/settings.d \
 $DLANGUI_DIR/src/dlangui/core/linestream.d \
 $DLANGUI_DIR/src/dlangui/core/streams.d \
+$DLANGUI_DIR/src/dlangui/core/syntax.d \
+$DLANGUI_DIR/src/dlangui/core/xmlsyntax.d \
 $DLANGUI_DIR/src/dlangui/core/cssparser.d \
 $DLANGUI_DIR/src/dlangui/core/signals.d \
 $DLANGUI_DIR/src/dlangui/graphics/drawbuf.d \

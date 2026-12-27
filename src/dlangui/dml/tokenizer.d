@@ -58,8 +58,8 @@ enum TokenType : ushort {
 
 struct Token {
     TokenType type;
-    ushort line;
-    ushort pos;
+    int line;
+    int pos;
     bool multiline;
     string text;
     union {
@@ -106,8 +106,8 @@ final class Tokenizer {
     protected string[] _singleLineCommentPrefixes;
     protected LineStream  _lines;
     protected dchar[] _lineText;
-    protected ushort _line;
-    protected ushort _pos;
+    protected int _line;
+    protected int _pos;
     protected int _len;
     protected dchar _prevChar;
     protected string _filename;
