@@ -1635,7 +1635,8 @@ private immutable KeyName[] KEY_NAME_ALIASES = [
 /**
     Converts a key name, as returned by `keyName()`, to its KeyCode enum value; case doesn't matter
 
-    A number, `0x000000bc`, is the code of a key without a name. Returns 0 for an unknown name.
+    A number, `0x000000bc`, is the code of a key without a name; codes that Windows, SDL and X11 sent for punctuation
+    keys before #1489 give the key's code of today. Returns 0 for an unknown name.
 */
 uint parseKeyName(string name) {
     import std.uni : sicmp;
@@ -1653,7 +1654,11 @@ uint parseKeyName(string name) {
                 return 0;
             code = code * 16 + (ch <= '9' ? ch - '0' : (ch | 0x20) - 'a' + 10);
         }
-        return code;
+        if ((code & 0xFFFF0000) == 0x10000) { // a character, from SDL and X11
+            immutable uint known = keyCodeOfChar(code & 0xFFFF);
+            return known ? known : code;
+        }
+        return keyCodeOfVirtualKey(code);
     }
     return 0;
 }
@@ -1679,11 +1684,11 @@ unittest {
         assert(b.parse(a.toString) && b == a, a.toString);
     }
     foreach (member; __traits(allMembers, KeyCode)) {
-        immutable uint keyCode = __traits(getMember, KeyCode, member);
-        if (keyCode == KeyCode.NONE)
-            continue;
-        foreach (flags; [0, KeyFlag.Control, KeyFlag.Control | KeyFlag.Alt | KeyFlag.Shift | KeyFlag.Menu])
-            check(keyCode, flags);
+        enum uint keyCode = __traits(getMember, KeyCode, member);
+        static if (keyCode != KeyCode.NONE) {
+            foreach (flags; [0, KeyFlag.Control, KeyFlag.Control | KeyFlag.Alt | KeyFlag.Shift | KeyFlag.Menu])
+                check(keyCode, flags);
+        }
     }
     foreach (flags; [KeyFlag.LControl, KeyFlag.RControl, KeyFlag.LControl | KeyFlag.RControl, KeyFlag.LAlt, KeyFlag.RAlt,
             KeyFlag.LAlt | KeyFlag.RAlt, KeyFlag.LShift, KeyFlag.RShift, KeyFlag.LShift | KeyFlag.RShift, KeyFlag.LMenu,
@@ -1712,6 +1717,10 @@ unittest {
     assert(parsed(`Ctrl+ "+"`) == [KeyCode.ADD, KeyFlag.Control]);
     assert(parsed(`Ctrl+ "-"`) == [KeyCode.SUB, KeyFlag.Control]);
     assert(parsed("Ctrl+0x000000bc") == [KeyCode.KEY_COMMA, KeyFlag.Control]);
+    // codes sent before #1489: by Windows, by SDL and X11; the last one is still sent
+    assert(parsed("Ctrl+0x000000bb") == [KeyCode.EQUAL, KeyFlag.Control]);
+    assert(parsed("Ctrl+0x0001003d") == [KeyCode.EQUAL, KeyFlag.Control]);
+    assert(parsed("Ctrl+0x00010021") == [0x10021, KeyFlag.Control]);
     assert(parsed(" Shift+ a") == [KeyCode.KEY_A, KeyFlag.Shift]);
     assert(parsed("Ctrl+Slash") == [KeyCode.KEY_DIVIDE, KeyFlag.Control]);
     assert(parsed("escape") == [KeyCode.ESCAPE, 0]);
