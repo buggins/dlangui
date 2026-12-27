@@ -116,6 +116,8 @@ class AppFrame : VerticalLayout, MenuItemClickHandler, MenuItemActionHandler {
         return _shortcutSettings;
     }
 
+    /// Sets the shortcuts of the actions in the settings. Can be called again after changes: actions that aren't in the
+    /// settings any more keep theirs unless `resetActionAccelerators()` or `clearActionAcceleratorsMap()` is called before
     bool applyShortcutsSettings() {
         if (shortcutSettings.loaded) {
             foreach(key, value; _shortcutSettings.setting.map) {
@@ -123,27 +125,9 @@ class AppFrame : VerticalLayout, MenuItemClickHandler, MenuItemActionHandler {
                 if (actionId == 0) {
                     Log.e("applyShortcutsSettings: Unknown action name: ", key);
                 } else {
-                    Accelerator[] accelerators = [];
-                    if (value.isArray) {
-                        for (int i = 0; i < value.length; i++) {
-                            string v = value[i].str;
-                            Accelerator a;
-                            if (a.parse(v)) {
-                                //Log.d("Read accelerator for action ", key, " : ", a.toString);
-                                accelerators ~= a;
-                            } else
-                                Log.e("applyShortcutsSettings: cannot parse accelerator: ", v);
-                        }
-                    } else {
-                        string v = value.str;
-                        Accelerator a;
-                        if (a.parse(v)) {
-                            //Log.d("Read accelerator for action ", key, " : ", a.toString);
-                            accelerators ~= a;
-                        } else
-                            Log.e("applyShortcutsSettings: cannot parse accelerator: ", v);
-                    }
-                    setActionAccelerators(actionId, accelerators);
+                    Accelerator[] accelerators;
+                    if (readShortcutSetting(key, value, accelerators))
+                        setActionAccelerators(actionId, accelerators);
                 }
             }
             return true;
@@ -154,23 +138,8 @@ class AppFrame : VerticalLayout, MenuItemClickHandler, MenuItemActionHandler {
     /// set shortcut settings from actions and save to file - useful for initial settings file version creation
     bool saveShortcutsSettings(const(Action)[] actions) {
         shortcutSettings.setting.clear();
-        foreach(a; actions) {
-            string name = actionIdToName(a.id);
-            if (name) {
-                const(Accelerator)[] acc = a.accelerators;
-                if (acc.length > 0) {
-                    if (acc.length == 1) {
-                        _shortcutSettings.setting[name] = acc[0].toString;
-                    } else {
-                        string[] array;
-                        foreach(accel; acc) {
-                            array ~= accel.toString;
-                        }
-                        _shortcutSettings.setting[name] = array;
-                    }
-                }
-            }
-        }
+        foreach(a; actions)
+            writeShortcutSetting(shortcutSettings.setting, a);
         return shortcutSettings.save();
     }
 
@@ -291,4 +260,89 @@ class AppFrame : VerticalLayout, MenuItemClickHandler, MenuItemActionHandler {
         return false;
     }
 
+}
+
+/// Reads the shortcuts of an action from the settings: a text, or an array of texts; an empty array or text: none.
+/// False if nothing in it can be parsed: the action keeps the shortcuts it has
+private bool readShortcutSetting(string name, Setting value, out Accelerator[] accelerators) {
+    string[] texts;
+    if (value.isArray) {
+        foreach (i; 0 .. value.length)
+            texts ~= value[cast(int)i].str;
+    } else if (!value.isString) {
+        Log.e("applyShortcutsSettings: neither a text nor an array: ", name);
+        return false;
+    } else if (value.str.length) {
+        texts = [value.str];
+    }
+    foreach (text; texts) {
+        Accelerator a;
+        if (a.parse(text))
+            accelerators ~= a;
+        else
+            Log.e("applyShortcutsSettings: cannot parse accelerator: ", text, " of ", name);
+    }
+    return accelerators.length || !texts.length;
+}
+
+/// Writes the shortcuts of an action to the settings; without shortcuts: an empty array if its own ones were removed,
+/// else nothing
+private void writeShortcutSetting(Setting settings, const Action a) {
+    string name = actionIdToName(a.id);
+    const(Accelerator)[] acc = a.accelerators;
+    if (!name || (!acc.length && !hasActionAccelerators(a.id)))
+        return;
+    if (acc.length == 1) {
+        settings[name] = acc[0].toString;
+    } else {
+        string[] texts;
+        foreach (accel; acc)
+            texts ~= accel.toString;
+        settings[name] = texts;
+    }
+}
+
+/// Shortcuts in the settings: one, several, none (#1485)
+unittest {
+    enum FrameTestActions : int { None, One = 1_485_101, Several, Removed, NoShortcut }
+    registerActionEnum!FrameTestActions();
+    scope (exit) {
+        foreach (id; FrameTestActions.One .. FrameTestActions.max + 1)
+            resetActionAccelerators(id);
+    }
+    auto several = new Action(FrameTestActions.Several, KeyCode.F3, 0).addAccelerator(KeyCode.F4, KeyFlag.Shift);
+    auto actions = [new Action(FrameTestActions.One, KeyCode.F2, 0), several, new Action(FrameTestActions.Removed, KeyCode.F5, 0),
+            new Action(FrameTestActions.NoShortcut)];
+    setActionAccelerators(FrameTestActions.Removed, null);
+    auto settings = new Setting();
+    foreach (a; actions)
+        writeShortcutSetting(settings, a);
+    // as in the file
+    string json = settings.toJSON(true);
+    settings = new Setting();
+    settings.parseJSON(json);
+    assert(settings["FrameTestActions.One"].str == "F2");
+    assert(settings["FrameTestActions.Several"].strArray == ["F3", "Shift+F4"]);
+    assert(settings["FrameTestActions.Removed"].isArray && settings["FrameTestActions.Removed"].length == 0);
+    assert(settings["FrameTestActions.NoShortcut"] is null);
+    foreach (a; actions) {
+        Setting value = settings[actionIdToName(a.id)];
+        if (!value)
+            continue;
+        Accelerator[] acc;
+        assert(readShortcutSetting("", value, acc) && acc == a.accelerators);
+    }
+    // what can't be parsed isn't taken for "no shortcut"
+    Accelerator[] acc;
+    settings["wrong"] = "Ctrl+NoSuchKey";
+    settings["half"] = ["Ctrl+NoSuchKey", "F2"];
+    settings["empty"] = "";
+    assert(!readShortcutSetting("wrong", settings["wrong"], acc));
+    assert(readShortcutSetting("half", settings["half"], acc) && acc == [Accelerator(KeyCode.F2, 0)]);
+    assert(readShortcutSetting("empty", settings["empty"], acc) && !acc.length);
+    // nor is a value of another type
+    settings = new Setting();
+    settings.parseJSON(`{"null": null, "object": {}, "number": 5, "nulls": [null]}`);
+    foreach (name; ["null", "object", "number", "nulls"])
+        assert(!readShortcutSetting(name, settings[name], acc), name);
 }

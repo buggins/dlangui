@@ -474,25 +474,20 @@ class Action {
         }
         _stateUpdateFlag = stateUpdateFlag;
     }
-    /// returs array of accelerators
+    /// returns the accelerators: those set with `setActionAccelerators()` for the action's id (maybe none), else its own
     @property Accelerator[] accelerators() {
-        // check for accelerators override in settings
-        Accelerator[] res = findActionAccelerators(_id);
-        if (res) {
-            //Log.d("Found accelerators ", res);
-            return res;
-        }
-        // return this action accelerators
+        if (auto found = _id in actionAcceleratorsMap)
+            return *found;
         return _accelerators;
     }
-    /// returs const array of accelerators
+    /// ditto
     @property const(Accelerator)[] accelerators() const {
-        // check for accelerators override in settings
-        Accelerator[] res = findActionAccelerators(_id);
-        if (res) {
-            //Log.d("Found accelerators ", res);
-            return res;
-        }
+        if (auto found = _id in actionAcceleratorsMap)
+            return *found;
+        return _accelerators;
+    }
+    /// returns the action's own accelerators, also if others are set with `setActionAccelerators()`
+    @property const(Accelerator)[] defaultAccelerators() const {
         return _accelerators;
     }
     /// returns text description for first accelerator of action; null if no accelerators
@@ -610,35 +605,57 @@ const int SEPARATOR_ACTION_ID = -1;
 __gshared Action ACTION_SEPARATOR = new Action(SEPARATOR_ACTION_ID);
 
 
-/// Map of Accelerator to Action
+/// Map of Accelerator to Action. If several actions have the same accelerator, the last one added gets it.
+/// Follows later changes by `setActionAccelerators()`, `resetActionAccelerators()` and `clearActionAcceleratorsMap()`.
 struct ActionMap {
     protected Action[Accelerator] _map;
+    /// all actions, in the order they were added
+    private Action[] _actions;
+    /// value of `actionAcceleratorsRevision` the map was built with
+    private uint _revision;
+
     /// Add all actions from list
     void add(ActionList items) {
-        foreach(a; items) {
-            foreach(acc; a.accelerators)
-                _map[acc] = a;
-        }
+        foreach(a; items)
+            add(a);
     }
     /// Add array of actions
     void add(Action[] items) {
-        foreach(a; items) {
-            foreach(acc; a.accelerators)
-                _map[acc] = a;
-        }
+        foreach(a; items)
+            add(a);
     }
     /// Add array of actions
     void add(const Action[] items) {
-        foreach(a; items) {
-            foreach(acc; a.accelerators)
-                _map[acc] = a.clone;
-        }
+        foreach(a; items)
+            add(a.clone);
     }
     /// Add action
     void add(Action a) {
-        foreach(acc; a.accelerators)
-            _map[acc] = a;
+        update();
+        _actions ~= a;
+        addToMap(a);
     }
+
+    private void addToMap(Action a) {
+        foreach (acc; a.accelerators) {
+            if (auto other = acc in _map) {
+                if (other.id != a.id && (other.id in actionAcceleratorsMap || a.id in actionAcceleratorsMap))
+                    Log.d("Shortcut ", acc.toString, " of action ", actionIdToName(other.id), " is used for ", actionIdToName(a.id));
+            }
+            _map[acc] = a;
+        }
+    }
+
+    /// builds the map again if accelerators were changed
+    private void update() {
+        if (_revision == actionAcceleratorsRevision)
+            return;
+        _revision = actionAcceleratorsRevision;
+        _map = null;
+        foreach (a; _actions)
+            addToMap(a);
+    }
+
     private static __gshared immutable uint[] flagMasks = [
         KeyFlag.LRControl | KeyFlag.LRAlt | KeyFlag.LRShift | KeyFlag.LRMenu,
 
@@ -663,6 +680,7 @@ struct ActionMap {
     ];
     /// Aind action by key, return null if not found
     Action findByKey(uint keyCode, uint flags) {
+        update();
         Accelerator acc;
         acc.keyCode = keyCode;
         foreach(mask; flagMasks) {
@@ -676,9 +694,11 @@ struct ActionMap {
     }
 
     int opApply(int delegate(ref Action) op) {
+        update();
         int result = 0;
-        foreach (ref Accelerator acc; _map.byKey) {
-            result = op(_map[acc]);
+        auto map = _map; // `op` can change accelerators: then _map is another one
+        foreach (ref Action a; map) {
+            result = op(a);
 
             if (result)
                 break;
@@ -1902,16 +1922,29 @@ interface CustomEventTarget {
 private static __gshared string[int] actionIdToNameMap;
 private static __gshared int[string] actionNameToIdMap;
 private static __gshared Accelerator[][int] actionAcceleratorsMap;
+/// changes with each change of `actionAcceleratorsMap`
+private static __gshared uint actionAcceleratorsRevision;
 
-/// clear global action accelerators map
+/// clear global action accelerators map: all actions get their own accelerators back
 void clearActionAcceleratorsMap() {
-    destroy(actionAcceleratorsMap);
+    actionAcceleratorsMap = null;
+    actionAcceleratorsRevision++;
 }
-/// overrides accelerators for action by id
+/// overrides accelerators for action by id; with an empty list the action has none. Works for existing actions too
 void setActionAccelerators(int actionId, Accelerator[] accelerators) {
     actionAcceleratorsMap[actionId] = accelerators;
+    actionAcceleratorsRevision++;
 }
-/// lookup accelerators override for action by id
+/// removes the override of `setActionAccelerators()`: the action gets its own accelerators back
+void resetActionAccelerators(int actionId) {
+    if (actionAcceleratorsMap.remove(actionId))
+        actionAcceleratorsRevision++;
+}
+/// true if accelerators are set for the action with `setActionAccelerators()`, maybe an empty list
+bool hasActionAccelerators(int actionId) {
+    return (actionId in actionAcceleratorsMap) !is null;
+}
+/// lookup accelerators override for action by id; null if there is none, see also `hasActionAccelerators()`
 Accelerator[] findActionAccelerators(int actionId) {
     if (auto found = actionId in actionAcceleratorsMap) {
         return *found;
@@ -1923,9 +1956,7 @@ Accelerator[] findActionAccelerators(string actionName) {
     int actionId = actionNameToId(actionName);
     if (actionId == 0)
         return null;
-    if (auto found = actionAcceleratorsMap[actionId])
-        return found;
-    return null;
+    return findActionAccelerators(actionId);
 }
 
 /// converts id to name for actions registered by registerActionEnum, returns null if not found
@@ -1972,4 +2003,81 @@ void registerActionEnum(T)() if (is(T == enum)) {
         actionIdToNameMap[memberValues[i]] = memberNames[i];
         actionNameToIdMap[memberNames[i]] = memberValues[i];
     }
+}
+
+/// Overrides of accelerators: another one, none, and back to the default; also for actions already in a map (#1485)
+unittest {
+    auto oldMap = actionAcceleratorsMap;
+    auto oldRevision = actionAcceleratorsRevision;
+    actionAcceleratorsMap = null;
+    scope (exit) {
+        actionAcceleratorsMap = oldMap;
+        actionAcceleratorsRevision = oldRevision + 100; // no map is up to date
+    }
+    enum { first = 1_485_001, second, third }
+    const action = new Action(first, KeyCode.F2, 0);
+    ActionMap map;
+    map.add([action, new Action(second, KeyCode.F3, 0)]);
+    map.add(new Action(third, "THIRD"));
+    int found(uint keyCode) {
+        Action a = map.findByKey(keyCode, 0);
+        return a ? a.id : 0;
+    }
+    assert(found(KeyCode.F2) == first && found(KeyCode.F3) == second && found(KeyCode.F4) == 0);
+    assert(!hasActionAccelerators(first) && findActionAccelerators(first) is null);
+    // another one
+    setActionAccelerators(first, [Accelerator(KeyCode.F4, 0)]);
+    assert(action.accelerators == [Accelerator(KeyCode.F4, 0)] && action.defaultAccelerators == [Accelerator(KeyCode.F2, 0)]);
+    assert(found(KeyCode.F2) == 0 && found(KeyCode.F4) == first);
+    // an action without an accelerator of its own
+    setActionAccelerators(third, [Accelerator(KeyCode.F2, 0)]);
+    assert(found(KeyCode.F2) == third);
+    // none
+    setActionAccelerators(first, null);
+    assert(hasActionAccelerators(first) && !action.accelerators.length && !action.checkAccelerator(KeyCode.F2, 0));
+    assert((cast(Action)action).acceleratorText is null);
+    assert(found(KeyCode.F4) == 0 && found(KeyCode.F2) == third);
+    int count;
+    foreach (Action a; map)
+        count++;
+    assert(count == 2);
+    // the key of another action: the last one added gets it, and the other one when it is free again
+    setActionAccelerators(first, [Accelerator(KeyCode.F3, 0)]);
+    assert(found(KeyCode.F3) == second);
+    setActionAccelerators(second, null);
+    assert(found(KeyCode.F3) == first);
+    // back to the default
+    resetActionAccelerators(first);
+    assert(!hasActionAccelerators(first) && found(KeyCode.F3) == 0);
+    resetActionAccelerators(third);
+    assert(found(KeyCode.F2) == first);
+    clearActionAcceleratorsMap();
+    assert(found(KeyCode.F2) == first && found(KeyCode.F3) == second);
+    // a change while the actions are listed
+    count = 0;
+    foreach (Action a; map) {
+        setActionAccelerators(first, null);
+        setActionAccelerators(second, null);
+        assert(found(KeyCode.F2) == 0 && found(KeyCode.F3) == 0);
+        count++;
+    }
+    assert(count == 2);
+    clearActionAcceleratorsMap();
+    // an action added after a change
+    setActionAccelerators(first, [Accelerator(KeyCode.F5, 0)]);
+    map.add(new Action(1_485_004, KeyCode.F6, 0));
+    assert(found(KeyCode.F2) == 0 && found(KeyCode.F5) == first && found(KeyCode.F6) == 1_485_004);
+}
+
+/// Overrides by name; no range error for an action without one
+unittest {
+    enum ShortcutTestActions : int { None, Test = 1_485_010 }
+    registerActionEnum!ShortcutTestActions();
+    scope (exit)
+        resetActionAccelerators(ShortcutTestActions.Test);
+    assert(actionNameToId("ShortcutTestActions.Test") == ShortcutTestActions.Test);
+    assert(findActionAccelerators("ShortcutTestActions.Test") is null);
+    assert(findActionAccelerators("ShortcutTestActions.Other") is null);
+    setActionAccelerators(ShortcutTestActions.Test, [Accelerator(KeyCode.F2, 0)]);
+    assert(findActionAccelerators("ShortcutTestActions.Test") == [Accelerator(KeyCode.F2, 0)]);
 }
