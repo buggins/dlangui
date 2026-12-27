@@ -798,7 +798,9 @@ class TabHost : FrameLayout, TabHandler {
 
     protected override void onTabChanged(string newActiveTabId, string previousTabId) {
         if (newActiveTabId !is null) {
-            showChild(newActiveTabId, _hiddenTabsVisibility, true);
+            immutable bool updateFocus = !_addingFirstTab;
+            _addingFirstTab = false; // only for this change: a handler can select another tab
+            showChild(newActiveTabId, _hiddenTabsVisibility, updateFocus);
         }
         if (tabChanged.assigned)
             tabChanged(newActiveTabId, previousTabId);
@@ -831,9 +833,8 @@ class TabHost : FrameLayout, TabHandler {
         assert(widget.id !is null, "ID for tab host page is mandatory");
         assert(_children.indexOf(id) == -1, "duplicate ID for tab host page");
         _tabControl.addTab(widget.id, label, iconId, enableCloseButton, tooltipText);
-        tabInitialization(widget);
         //widget.focusGroup = true; // doesn't allow move focus outside of tab content
-        addChild(widget);
+        addTabBody(widget);
         return this;
     }
 
@@ -843,8 +844,7 @@ class TabHost : FrameLayout, TabHandler {
         assert(widget.id !is null, "ID for tab host page is mandatory");
         assert(_children.indexOf(id) == -1, "duplicate ID for tab host page");
         _tabControl.addTab(widget.id, labelResourceId, iconId, enableCloseButton, tooltipText);
-        tabInitialization(widget);
-        addChild(widget);
+        addTabBody(widget);
         return this;
     }
 
@@ -854,18 +854,25 @@ class TabHost : FrameLayout, TabHandler {
         assert(widget.id !is null, "ID for tab host page is mandatory");
         assert(_children.indexOf(id) == -1, "duplicate ID for tab host page");
         _tabControl.addTab(widget.id, label, iconId, enableCloseButton, tooltipText);
-        tabInitialization(widget);
-        addChild(widget);
+        addTabBody(widget);
         return this;
     }
 
-    // handles initial tab selection & hides subsequently added tabs so
+    /// true while addTab() selects the first tab: it doesn't take the focus
+    private bool _addingFirstTab;
+
+    // adds the body of a new tab; handles initial tab selection & hides subsequently added tabs so
     // they don't appear in the same frame
-    private void tabInitialization(Widget widget) {
-        if(_tabControl.selectedTabId is null) {
-            selectTab(_tabControl.tab(0).id,false);
-        } else {
+    private void addTabBody(Widget widget) {
+        immutable bool first = _tabControl.selectedTabId is null;
+        if (!first)
             widget.visibility = Visibility.Invisible;
+        addChild(widget);
+        // after addChild(): handlers of tabChanged find the tab's body (#1460)
+        if (first) {
+            _addingFirstTab = true;
+            scope(exit) _addingFirstTab = false;
+            selectTab(_tabControl.tab(0).id, false);
         }
     }
 
@@ -1272,4 +1279,53 @@ unittest {
     // another tab renamed: the selection stays
     rename(second, "d");
     assert(t.selectedTabId == "a" && t.selectedTabBody is again);
+}
+
+// tabChanged of the first tab: its body is in the host already (#1460)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    auto _ = useTestTheme();
+    auto t = new TabWidget("tabs");
+    scope(exit) destroy(t);
+    static class Page : Widget {
+        int focused;
+        this(string id) { super(id); }
+        override Widget setFocus(FocusReason reason = FocusReason.Unspecified) {
+            focused++;
+            return super.setFocus(reason);
+        }
+    }
+    string[] changes;
+    Widget body;
+    t.tabChanged = delegate(string newTabId, string previousTabId) {
+        changes ~= newTabId;
+        body = t.selectedTabBody;
+        assert(body && body is t.tabBody(newTabId) && body.visibility == Visibility.Visible);
+    };
+    Page first = new Page("a");
+    t.addTab(first, "a"d);
+    assert(changes == ["a"] && body is first);
+    assert(first.focused == 0); // adding a tab doesn't take the focus
+    // the next one is hidden, and selected only by selectTab()
+    Page second = new Page("b");
+    t.addTab(second, "b"d);
+    assert(changes == ["a"] && second.visibility == Visibility.Invisible);
+    t.selectTab("b");
+    assert(second.focused == 1);
+    assert(changes == ["a", "b"] && body is second && first.visibility == Visibility.Invisible);
+
+    // a handler of the first tab's change adds and selects another one: that one gets the focus
+    auto t2 = new TabWidget("tabs2");
+    scope(exit) destroy(t2);
+    Page other = new Page("d");
+    t2.tabChanged = delegate(string newTabId, string previousTabId) {
+        if (newTabId == "c") {
+            t2.addTab(other, "d"d);
+            t2.selectTab("d");
+        }
+    };
+    Page added = new Page("c");
+    t2.addTab(added, "c"d);
+    assert(t2.selectedTabBody is other && other.visibility == Visibility.Visible);
+    assert(added.focused == 0 && other.focused == 1);
 }
