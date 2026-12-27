@@ -278,6 +278,56 @@ private GC createGC(Display* display, XWindow win)
     return gc;
 }
 
+/// true if Ctrl is held and AltGr isn't: the key is a shortcut, not text (#1459)
+private bool isCtrlShortcut(uint state) @safe pure nothrow @nogc {
+    return (state & ControlMask) && !(state & Mod5Mask);
+}
+
+/// the key of a shortcut with Ctrl+Shift is the unshifted one, as in the SDL backend: Ctrl+Shift+/, not Ctrl+Shift+?
+/// (#1459); letters and digits stay (digits are shifted in some layouts), punctuation with a key code of its own (Ctrl+/
+/// is Ctrl+Shift+7 in the German layout), and other keys than Latin-1 characters
+private KeySym shortcutKeysym(KeySym ks, KeySym unshifted, uint state) @safe pure nothrow @nogc {
+    import std.ascii : isAlphaNum;
+    if (!isCtrlShortcut(state) || !(state & ShiftMask) || unshifted == NoSymbol)
+        return ks;
+    if (ks <= 0x20 || ks > 0xFF || isAlphaNum(cast(dchar)ks))
+        return ks;
+    switch (ks) { // see convertKeyCode()
+        case '/', ',', '.', '[', ']':
+            return ks;
+        default:
+            return unshifted;
+    }
+}
+
+/// ditto, for the key of event; ks: its keysym
+private KeySym shortcutKeysym(XKeyEvent * event, KeySym ks) {
+    // the state has the keyboard group in bits 13 and 14; XLookupKeysym knows the first two groups
+    immutable uint group = (event.state >> 13) & 3;
+    if (group > 1)
+        return ks;
+    KeySym unshifted = XLookupKeysym(event, group * 2);
+    if (unshifted > 0xFF) // Russian layout etc.: Xlib took ks from the Latin one
+        unshifted = XLookupKeysym(event, 0);
+    return shortcutKeysym(ks, unshifted, event.state);
+}
+
+@safe unittest {
+    import x11.keysymdef;
+    assert(isCtrlShortcut(ControlMask) && isCtrlShortcut(ControlMask | ShiftMask | Mod2Mask)); // Mod2: NumLock
+    assert(!isCtrlShortcut(0) && !isCtrlShortcut(ShiftMask) && !isCtrlShortcut(ControlMask | Mod5Mask));
+    enum ctrlShift = ControlMask | ShiftMask;
+    assert(shortcutKeysym(XK_question, XK_slash, ctrlShift) == XK_slash);
+    assert(shortcutKeysym(XK_exclam, XK_1, ctrlShift) == XK_1);
+    assert(shortcutKeysym(XK_question, XK_slash, ShiftMask) == XK_question);
+    assert(shortcutKeysym(XK_1, XK_ampersand, ctrlShift) == XK_1); // French layout
+    assert(shortcutKeysym(XK_slash, XK_7, ctrlShift) == XK_slash); // German layout
+    assert(shortcutKeysym(XK_period, XK_semicolon, ctrlShift) == XK_period); // French layout
+    assert(shortcutKeysym(XK_A, XK_a, ctrlShift) == XK_A);
+    assert(shortcutKeysym(XK_ISO_Left_Tab, XK_Tab, ctrlShift) == XK_ISO_Left_Tab);
+    assert(shortcutKeysym(XK_question, NoSymbol, ctrlShift) == XK_question);
+}
+
 class X11Window : DWindow {
     protected X11Platform _platform;
     protected dstring _caption;
@@ -1950,6 +2000,14 @@ class X11Window : DWindow {
             case XK_slash:
             case XK_KP_Divide:
                 return KeyCode.KEY_DIVIDE;
+            case XK_comma:
+                return KeyCode.KEY_COMMA;
+            case XK_period:
+                return KeyCode.KEY_PERIOD;
+            case XK_bracketleft:
+                return KeyCode.KEY_BRACKETOPEN;
+            case XK_bracketright:
+                return KeyCode.KEY_BRACKETCLOSE;
             default:
                 return 0x10000 | keyCode;
         }
@@ -2531,10 +2589,12 @@ class X11Platform : Platform {
                         // ignore, invalid text
                     }
                     debug(x11) Log.d("X11: KeyPress event bytes=", txt.length, " text=", txt, " dtext=", dtext);
-                    if (dtext.length) {
+                    // Xlib turns only some keys into control characters with Ctrl; the others keep their text, but
+                    // are shortcuts too (#1459). Key code 0: text of an input method
+                    if (dtext.length && (!isCtrlShortcut(event.xkey.state) || event.xkey.keycode == 0)) {
                         w.processTextInput(dtext, event.xkey.state);
                     } else {
-                        w.processKeyEvent(KeyAction.KeyDown, cast(uint)ks,
+                        w.processKeyEvent(KeyAction.KeyDown, cast(uint)shortcutKeysym(&event.xkey, ks),
                             //event.xkey.keycode,
                             event.xkey.state);
                     }
@@ -2549,7 +2609,7 @@ class X11Platform : Platform {
                     char[100] buf;
                     KeySym ks;
                     XLookupString(&event.xkey, buf.ptr, buf.length - 1, &ks, &compose);
-                    w.processKeyEvent(KeyAction.KeyUp, cast(uint)ks,
+                    w.processKeyEvent(KeyAction.KeyUp, cast(uint)shortcutKeysym(&event.xkey, ks),
                         //event.xkey.keycode,
                         event.xkey.state);
                 } else {
