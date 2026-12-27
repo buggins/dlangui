@@ -1764,6 +1764,10 @@ class Window : CustomEventTarget {
             }
             return true;
         }
+        Widget focus = focusedWidget;
+        PopupWidget modal = modalPopup();
+        if (focus !is null && (!modal || modal.isChild(focus)) && focus.handlesShortcutKey(keyCode, event.flags))
+            return false;
         immutable pressed = Accelerator(keyCode, event.flags);
         const(Accelerator)[] accelerators;
         if (!forEachKeyActionWidget((Widget w) {
@@ -2829,6 +2833,16 @@ unittest {
             return false;
         }
     }
+    // handles Ctrl+K itself, but not Alt+K (#1497)
+    static class Terminal : Widget {
+        uint[] pressed;
+        override bool handlesShortcutKey(uint keyCode, uint flags) { return keyCode == K && !!(flags & KeyFlag.Control); }
+        override bool onKeyEvent(KeyEvent event) {
+            if (event.action == KeyAction.KeyDown)
+                pressed ~= event.keyCode;
+            return true;
+        }
+    }
     auto _ = useTestEnvironment();
     Platform savedPlatform = Platform._instance;
     auto testPlatform = new TestPlatform();
@@ -2845,7 +2859,9 @@ unittest {
     auto other = new EditBox("other");
     editor.acceleratorMap.add(new Action(editorKX, "TEST")
         .addAccelerator(Accelerator(K, KeyFlag.Control, KeyCode.KEY_X, KeyFlag.Control)));
-    frame.addChildren([tracker, editor, other]);
+    auto terminal = new Terminal;
+    terminal.focusable = true;
+    frame.addChildren([tracker, editor, other, terminal]);
     window.mainWidget = frame;
     window._firstDrawCalled = true;
     window.setFocus(editor);
@@ -2963,6 +2979,15 @@ unittest {
     send(KeyAction.KeyDown, KeyCode.LALT, alt);
     send(KeyAction.KeyUp, KeyCode.LALT);
     assert(tracker.released[$ - 1] == KeyCode.LALT); // alone
+    // a widget that handles the first key itself gets both; another first key is still one
+    window.setFocus(terminal);
+    assert(window.focusedWidget is terminal);
+    key(K, ctrl);
+    key(KeyCode.KEY_C, ctrl);
+    assert(run() == [] && terminal.pressed == [K, uint(KeyCode.KEY_C)]);
+    key(K, alt);
+    key(D, alt);
+    assert(run() == [altKD] && terminal.pressed.length == 2);
 }
 
 /**
