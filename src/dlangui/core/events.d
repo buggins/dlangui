@@ -1412,6 +1412,54 @@ enum KeyCode : uint {
     EQUAL = 0x206,
 }
 
+/// The key code of a punctuation character on a key, 0 for other characters; for backends that get the character of the
+/// pressed key. `/`, `*`, `+` and `-` have the codes of the number pad's keys (#1489)
+uint keyCodeOfChar(dchar ch) @safe pure nothrow @nogc {
+    switch (ch) {
+        case '/': return KeyCode.KEY_DIVIDE;
+        case '*': return KeyCode.KEY_MULTIPLY;
+        case '+': return KeyCode.KEY_ADD;
+        case '-': return KeyCode.KEY_SUBTRACT;
+        case ',': return KeyCode.KEY_COMMA;
+        case '.': return KeyCode.KEY_PERIOD;
+        case '[': return KeyCode.KEY_BRACKETOPEN;
+        case ']': return KeyCode.KEY_BRACKETCLOSE;
+        case ';': return KeyCode.SEMICOLON;
+        case '\'': return KeyCode.QUOTE;
+        case '\\': return KeyCode.BACKSLASH;
+        case '=': return KeyCode.EQUAL;
+        case '`': return KeyCode.TILDE;
+        default: return 0;
+    }
+}
+
+/// The key code of a Windows virtual key code: the same but for punctuation keys, which are named by their characters in
+/// the US layout (as letters are named by their Latin ones in the Russian layout) (#1489)
+uint keyCodeOfVirtualKey(uint vk) @safe pure nothrow @nogc {
+    switch (vk) {
+        case 0xBA: return KeyCode.SEMICOLON;    // VK_OEM_1
+        case 0xBB: return KeyCode.EQUAL;        // VK_OEM_PLUS
+        case 0xBD: return KeyCode.KEY_SUBTRACT; // VK_OEM_MINUS
+        case 0xBF: return KeyCode.KEY_DIVIDE;   // VK_OEM_2
+        case 0xC0: return KeyCode.TILDE;        // VK_OEM_3
+        case 0xDC: return KeyCode.BACKSLASH;    // VK_OEM_5
+        case 0xDE: return KeyCode.QUOTE;        // VK_OEM_7
+        default: return vk; // VK_OEM_COMMA, VK_OEM_PERIOD, VK_OEM_4 and VK_OEM_6 are KeyCode values
+    }
+}
+
+@safe unittest {
+    // the punctuation keys of the US layout have the same codes from both functions
+    static immutable uint[] keys = [0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE];
+    foreach (i, ch; ";=,-./`[\\]'")
+        assert(keyCodeOfChar(ch) && keyCodeOfChar(ch) == keyCodeOfVirtualKey(keys[i]));
+    assert(keyCodeOfChar('+') == KeyCode.ADD && keyCodeOfChar('*') == KeyCode.MUL);
+    foreach (ch; "a5 #\u0436\0"d)
+        assert(!keyCodeOfChar(ch));
+    foreach (uint keyCode; [KeyCode.KEY_A, KeyCode.F1, KeyCode.SUB, KeyCode.ESCAPE])
+        assert(keyCodeOfVirtualKey(keyCode) == keyCode);
+}
+
 /// Keyboard event
 class KeyEvent {
     /// action

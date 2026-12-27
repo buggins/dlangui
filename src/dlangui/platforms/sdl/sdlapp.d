@@ -1645,9 +1645,26 @@ class SDLWindow : Window {
                 return KeyCode.LWIN;
             case SDLK_RGUI:
                 return KeyCode.RWIN;
-            case '/':
+            case SDLK_KP_DIVIDE:
                 return KeyCode.KEY_DIVIDE;
+            case SDLK_KP_MULTIPLY:
+                return KeyCode.KEY_MULTIPLY;
+            case SDLK_KP_PLUS:
+                return KeyCode.KEY_ADD;
+            case SDLK_KP_MINUS:
+                return KeyCode.KEY_SUBTRACT;
+            case SDLK_PAUSE:
+                return KeyCode.PAUSE;
+            case SDLK_CAPSLOCK:
+                return KeyCode.CAPS;
+            case SDLK_NUMLOCKCLEAR:
+                return KeyCode.NUMLOCK;
+            case SDLK_SCROLLLOCK:
+                return KeyCode.SCROLL;
             default:
+                // printable keys: their character
+                if (uint code = keyCodeOfChar(keyCode))
+                    return code;
                 return 0x10000 | keyCode;
         }
     }
@@ -1759,8 +1776,15 @@ class SDLWindow : Window {
             if (((keyCodeIn >= SDLK_KP_1 && keyCodeIn <= SDLK_KP_0)
                  || keyCodeIn == SDLK_KP_PERIOD
                  //|| keyCodeIn >= 0x40000059 && keyCodeIn
-                 ) && isNumLockEnabled)
-                return false;
+                 ) && isNumLockEnabled) {
+                if (!(flags & (KeyFlag.Control | KeyFlag.Alt | KeyFlag.Menu)))
+                    return false; // the digit comes as text
+                // a shortcut: the digit, not the navigation key (#1489)
+                if (keyCodeIn == SDLK_KP_PERIOD)
+                    keyCode = KeyCode.DECIMAL;
+                else
+                    keyCode = keyCodeIn == SDLK_KP_0 ? KeyCode.NUM_0 : KeyCode.NUM_1 + (keyCodeIn - SDLK_KP_1);
+            }
         }
         bool res = dispatchKeyEvent(new KeyEvent(action, keyCode, flags));
 //            if ((keyCode & 0x10000) && (keyCode & 0xF000) != 0xF000) {

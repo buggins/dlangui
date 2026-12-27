@@ -3452,7 +3452,8 @@ class EditBox : EditWidgetBase {
         text = initialContent;
         acceleratorMap.add( [
             // zoom
-            new Action(EditorActions.ZoomIn, KeyCode.ADD, KeyFlag.Control),
+            new Action(EditorActions.ZoomIn, KeyCode.ADD, KeyFlag.Control).addAccelerator(KeyCode.EQUAL, KeyFlag.Control)
+                .addMacAccelerator(KeyCode.EQUAL, KeyFlag.Command),
             new Action(EditorActions.ZoomOut, KeyCode.SUB, KeyFlag.Control),
         ]);
         onThemeChanged();
