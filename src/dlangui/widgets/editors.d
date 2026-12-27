@@ -1188,7 +1188,12 @@ class EditWidgetBase : ScrollWidgetBase, EditableContentListener, MenuItemAction
     protected void updateMaxLineWidth() {
     }
 
+    /// set while `indentRange()` changes the lines
+    private bool _indentingRange;
+
     protected void processSmartIndent(EditOperation operation) {
+        if (_indentingRange) // a line with only a brace isn't a typed brace: its smart indent would undo the unindent (#1490)
+            return;
         if (!supportsSmartIndents)
             return;
         if (!smartIndents && !smartIndentsAfterPaste)
@@ -2186,8 +2191,8 @@ class EditWidgetBase : ScrollWidgetBase, EditableContentListener, MenuItemAction
                     cursorPos.pos = 0;
                 return ""d;
             }
-            if (cursor >= unindentPos)
-                cursorPos.pos -= unindentPos;
+            if (cursorPos) // in the removed spaces: now at the line start, not behind the end of a short line
+                cursorPos.pos = cursor >= unindentPos ? cursor - unindentPos : 0;
             return src[unindentPos .. $].dup;
         } else {
             // indent
@@ -2205,6 +2210,7 @@ class EditWidgetBase : ScrollWidgetBase, EditableContentListener, MenuItemAction
 
     /// indent / unindent range
     protected void indentRange(bool back) {
+        immutable bool hadSelection = !_selectionRange.empty;
         TextRange r = _selectionRange;
         r.start.pos = 0;
         if (r.end.pos > 0)
@@ -2214,7 +2220,9 @@ class EditWidgetBase : ScrollWidgetBase, EditableContentListener, MenuItemAction
         int lineCount = r.end.line - r.start.line;
         if (r.end.pos > 0)
             lineCount++;
-        dstring[] newContent = new dstring[lineCount + 1];
+        // a range that ends at the start of the next line needs an empty last entry; behind the document's last line it
+        // would add a line (#1490)
+        dstring[] newContent = new dstring[r.end.pos > 0 ? lineCount : lineCount + 1];
         bool changed = false;
         for (int i = 0; i < lineCount; i++) {
             dstring srcline = _content.line(r.start.line + i);
@@ -2227,8 +2235,17 @@ class EditWidgetBase : ScrollWidgetBase, EditableContentListener, MenuItemAction
             TextRange saveRange = r;
             TextPosition saveCursor = _caretPos;
             EditOperation op = new EditOperation(EditAction.Replace, r, newContent);
-            _content.performOperation(op, this);
-            _selectionRange = saveRange;
+            {
+                _indentingRange = true;
+                scope (exit)
+                    _indentingRange = false;
+                _content.performOperation(op, this);
+            }
+            if (saveRange.end.pos > 0)
+                saveRange.end = _content.lineEnd(saveRange.end.line);
+            // the caret's line indented without a selection: selecting it now would let the next typed character replace
+            // it (#1490)
+            _selectionRange = hadSelection ? saveRange : TextRange(saveCursor, saveCursor);
             _caretPos = saveCursor;
             ensureCaretVisible();
         }
@@ -6618,4 +6635,80 @@ static if (BACKEND_GUI) {
         px = draw(32, 40);
         assert(px(16, 20) == (ed._colorIconBreakpoint & 0xFFFFFF) && px(16, 6) == BG && px(2, 20) == BG);
     }
+}
+
+/// Indent and Unindent of the caret's line select nothing; selected lines stay selected (#1490)
+unittest {
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
+    auto editor = new EditBox("editor", "one\n    b\nthree"d);
+    scope (exit)
+        destroy(editor);
+    editor.useSpacesForTabs = true;
+    editor.tabSize = 4;
+    void run(EditorActions id) {
+        const a = new Action(id);
+        assert(editor.handleAction(a));
+    }
+    void check(dstring text, int line, int pos) {
+        assert(editor.text == text);
+        assert(editor.caretPos.line == line && editor.caretPos.pos == pos);
+        assert(editor.selectionRange.empty && editor.selectionRange.start.line == line
+                && editor.selectionRange.start.pos == pos);
+    }
+    editor.setCaretPos(1, 5);
+    run(EditorActions.Indent);
+    check("one\n        b\nthree", 1, 9);
+    run(EditorActions.Unindent);
+    check("one\n    b\nthree", 1, 5);
+    editor.setCaretPos(1, 2); // in the spaces
+    run(EditorActions.Unindent);
+    check("one\nb\nthree", 1, 0);
+    editor.setCaretPos(2, 5); // the last line
+    run(EditorActions.Indent);
+    check("one\nb\n    three", 2, 9);
+    run(EditorActions.Unindent);
+    check("one\nb\nthree", 2, 5);
+    // up to the end of the last line
+    editor.setCaretPos(1, 0);
+    run(EditorActions.SelectDocumentEnd);
+    run(EditorActions.Indent);
+    assert(editor.text == "one\n    b\n    three");
+    assert(editor.selectionRange.start.line == 1 && editor.selectionRange.start.pos == 0);
+    assert(editor.selectionRange.end.line == 2 && editor.selectionRange.end.pos == 9);
+    run(EditorActions.Unindent);
+    assert(editor.text == "one\nb\nthree");
+    editor.setCaretPos(0, 0);
+    run(EditorActions.SelectDown);
+    run(EditorActions.SelectDown);
+    assert(!editor.selectionRange.empty);
+    run(EditorActions.Indent);
+    assert(editor.text == "    one\n    b\nthree");
+    assert(editor.selectionRange.start.line == 0 && editor.selectionRange.end.line == 2);
+}
+
+/// Unindent of a last line with only a brace isn't undone by the smart indent, which still works for a typed one (#1490)
+unittest {
+    import dlangui.dml.dmlhighlight : DMLSyntaxSupport;
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
+    auto editor = new EditBox("editor", "    A {\n    }"d);
+    scope (exit)
+        destroy(editor);
+    editor.content.syntaxSupport = new DMLSyntaxSupport("");
+    editor.useSpacesForTabs = true;
+    editor.tabSize = 4;
+    editor.smartIndents = true;
+    editor.setCaretPos(1, 5);
+    const unindent = new Action(EditorActions.Unindent);
+    assert(editor.handleAction(unindent));
+    assert(editor.text == "    A {\n}");
+    assert(editor.caretPos.line == 1 && editor.caretPos.pos == 1);
+    const undo = new Action(EditorActions.Undo);
+    assert(editor.handleAction(undo)); // one step
+    assert(editor.text == "    A {\n    }");
+    editor.text = "    A {\n"d;
+    immutable end = TextPosition(1, 0);
+    assert(editor.content.performOperation(new EditOperation(EditAction.Replace, TextRange(end, end), "}"d), editor));
+    assert(editor.text == "    A {\n    }");
 }
