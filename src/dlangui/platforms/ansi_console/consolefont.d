@@ -216,6 +216,7 @@ class ConsoleFont : Font {
             return; // not visible - fully above or below clipping rectangle
         uint customizedTextFlags = (charProps.length ? charProps[0].textFlags : 0) | textFlags;
         bool underline = (customizedTextFlags & TextFlag.Underline) != 0;
+        scope(exit) buf.console.underline = false; // not for what is drawn next
         buf.console.backgroundColor = CONSOLE_TRANSPARENT_BACKGROUND;
         foreach(int i; 0 .. charsMeasured) {
             dchar ch = text[i];
@@ -240,15 +241,7 @@ class ConsoleFont : Font {
             if (x + xx < clip.left)
                 continue; // far at left of clipping region
 
-            if (underline) {
-                // draw underline
-                buf.console.underline = true;
-                // turn off underline after hot key
-                if (!(customizedTextFlags & TextFlag.Underline)) {
-                    underline = false;
-                    buf.console.underline = false;
-                }
-            }
+            buf.console.underline = underline;
 
             if (ch == ' ' || ch == '\t')
                 continue;
