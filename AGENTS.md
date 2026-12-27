@@ -44,8 +44,10 @@ DlangUI is a cross-platform GUI library for the D programming language.
   - macos ldc-latest (arm64). GitHub often has no runner for it: the job is cancelled after a long wait ("The job was not
     acquired by Runner") and the run counts as failed. Rerun it (`gh run rerun <id> --failed`), and don't merge before it
     ran: code of the pull request can fail on macOS only.
-  - The windows dmd-2.100.2 job sometimes fails while it links an example: "MS-Coff object module ... has magic = 6b31"
-    (Dec 2026, twice in a day, in different configurations). The old compiler wrote a broken library; a rerun passed.
+  - The windows dmd-2.100.2 job fails with "MS-Coff object module ... has magic = 6b31, should be 8664" (other values
+    later) if DMD writes a library in the wrong second (#1480): DMD before 2.114.0 takes an object whose timestamp ends
+    in 0x0002 (one second every 18.2 hours) for a "bigobj" one, and reads the upper half of the timestamp as its machine
+    type. Not a bug here: rerun the job.
   Steps: `dub test` in `examples/helloworld`, `dub test`, `dub test -c console` (#1051: console-only code and the
   terminal key/mouse parsing tests), then example1, dmledit and tetris built in the default and
   `console` configurations (`dub build --root=examples/<name>`); Windows also builds them with `-c sdl`, Ubuntu with
