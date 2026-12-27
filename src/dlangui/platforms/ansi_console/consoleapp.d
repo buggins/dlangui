@@ -121,6 +121,8 @@ class ConsolePlatform : Platform {
     */
     override Window createWindow(dstring windowCaption, Window parent, uint flags = WindowFlag.Resizable, uint width = 0, uint height = 0) {
         setDefaultLanguageAndThemeIfNecessary();
+        if (auto active = activeWindow)
+            active.forgetShortcutKeys(); // the new window gets the next key events
         ConsoleWindow res = new ConsoleWindow(this, windowCaption, parent, flags);
         _windowList ~= res;
         return res;
@@ -160,6 +162,14 @@ class ConsolePlatform : Platform {
         dstring copied = _clipboardText;
         scope(exit) _clipboardText = copied;
         setClipboardText(text);
+        // not a key of a shortcut with two steps (#1486)
+        if (auto w = activeWindow) {
+            w.cancelShortcutStep();
+            w._ignoreShortcutSteps = true;
+        }
+        scope(exit)
+            foreach (w; _windowList)
+                w._ignoreShortcutSteps = false;
         bool res = onConsoleKey(new KeyEvent(KeyAction.KeyDown, KeyCode.KEY_V, KeyFlag.Control));
         onConsoleKey(new KeyEvent(KeyAction.KeyUp, KeyCode.KEY_V, KeyFlag.Control));
         return res;

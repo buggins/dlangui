@@ -196,6 +196,12 @@ class AppFrame : VerticalLayout, MenuItemClickHandler, MenuItemActionHandler {
         return super.findKeyAction(keyCode, flags);
     }
 
+    /// ditto, for shortcuts with two steps
+    override Action findStepsAction(const Accelerator pressed) {
+        Action action = _mainMenu ? _mainMenu.findStepsAction(pressed) : null;
+        return action ? action : super.findStepsAction(pressed);
+    }
+
     protected void initialize() {
         _mainMenu = createMainMenu();
         _toolbarHost = createToolbars();

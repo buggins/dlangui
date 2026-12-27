@@ -1270,6 +1270,24 @@ public:
         return action;
     }
 
+    /// Map the keys of a shortcut with two steps to an action; if `pressed` has only the first step, any action with a
+    /// shortcut that starts so (#1486). Override it together with `findKeyAction()`, which is for one step
+    Action findStepsAction(const Accelerator pressed) {
+        return _acceleratorMap.findBySteps(pressed);
+    }
+
+    /// Runs an action found by its shortcut, if it is enabled; returns true if it was handled
+    bool runKeyAction(Action action) {
+        return isKeyActionEnabled(action) && dispatchAction(action);
+    }
+
+    /// updates the state of an action found by its shortcut: only enabled ones run
+    private bool isKeyActionEnabled(Action action) {
+        if ((action.stateUpdateFlag & ActionStateUpdateFlag.inAccelerator) && updateActionState(action, true) && action is _action)
+            handleActionStateChanged();
+        return action.state.enabled;
+    }
+
     /// process key event, return true if event is processed.
     bool onKeyEvent(KeyEvent event) {
         if (keyEvent.assigned && keyEvent(this, event))
@@ -1279,12 +1297,7 @@ public:
             Action action = findKeyAction(event.keyCode, event.flags); // & (KeyFlag.Shift | KeyFlag.Alt | KeyFlag.Control | KeyFlag.Menu)
             if (action !is null) {
                 //Log.d("Action found: ", action.id, " ", action.labelValue.id);
-                // update action state
-                if ((action.stateUpdateFlag & ActionStateUpdateFlag.inAccelerator) && updateActionState(action, true) && action is _action)
-                    handleActionStateChanged();
-
-                //run only enabled actions
-                if (action.state.enabled)
+                if (isKeyActionEnabled(action))
                     return dispatchAction(action);
             }
         }

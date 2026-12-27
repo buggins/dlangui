@@ -1777,13 +1777,13 @@ class SDLWindow : Window {
                  || keyCodeIn == SDLK_KP_PERIOD
                  //|| keyCodeIn >= 0x40000059 && keyCodeIn
                  ) && isNumLockEnabled) {
-                if (!(flags & (KeyFlag.Control | KeyFlag.Alt | KeyFlag.Menu)))
-                    return false; // the digit comes as text
-                // a shortcut: the digit, not the navigation key (#1489)
+                // for a shortcut: the digit, not the navigation key (#1489)
                 if (keyCodeIn == SDLK_KP_PERIOD)
                     keyCode = KeyCode.DECIMAL;
                 else
                     keyCode = keyCodeIn == SDLK_KP_0 ? KeyCode.NUM_0 : KeyCode.NUM_1 + (keyCodeIn - SDLK_KP_1);
+                if (!(flags & (KeyFlag.Control | KeyFlag.Alt | KeyFlag.Menu)) && !isShortcutStepKey(keyCode))
+                    return false; // the digit comes as text
             }
         }
         bool res = dispatchKeyEvent(new KeyEvent(action, keyCode, flags));

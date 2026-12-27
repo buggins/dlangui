@@ -68,6 +68,15 @@ class ToolBarHost : HorizontalLayout {
         }
         return null;
     }
+
+    /// ditto, for shortcuts with two steps
+    override Action findStepsAction(const Accelerator pressed) {
+        foreach (i; 0 .. childCount) {
+            if (auto a = child(i).findStepsAction(pressed))
+                return a;
+        }
+        return null;
+    }
 }
 
 /// image button for toolbar
@@ -146,6 +155,15 @@ class ToolBar : HorizontalLayout {
         for (int i = 0; i < childCount; i++) {
             auto a = child(i).findKeyAction(keyCode, flags);
             if (a)
+                return a;
+        }
+        return null;
+    }
+
+    /// ditto, for shortcuts with two steps
+    override Action findStepsAction(const Accelerator pressed) {
+        foreach (i; 0 .. childCount) {
+            if (auto a = child(i).findStepsAction(pressed))
                 return a;
         }
         return null;

@@ -278,6 +278,9 @@ private GC createGC(Display* display, XWindow win)
     return gc;
 }
 
+/// from X11/XKBlib.h: a held key sends no KeyRelease between its repeated KeyPress events
+private extern (C) int XkbSetDetectableAutoRepeat(Display * display, int detectable, int * supported) nothrow @nogc;
+
 /// true if Ctrl is held and AltGr isn't: the key is a shortcut, not text (#1459)
 private bool isCtrlShortcut(uint state) @safe pure nothrow @nogc {
     return (state & ControlMask) && !(state & Mod5Mask);
@@ -300,8 +303,8 @@ private KeySym shortcutKeysym(KeySym ks, KeySym unshifted, uint state) @safe pur
     }
 }
 
-/// ditto, for the key of event; ks: its keysym
-private KeySym shortcutKeysym(XKeyEvent * event, KeySym ks) {
+/// ditto, for the key of event; ks: its keysym; forcedState: added to the event's modifiers
+private KeySym shortcutKeysym(XKeyEvent * event, KeySym ks, uint forcedState = 0) {
     // the state has the keyboard group in bits 13 and 14; XLookupKeysym knows the first two groups
     immutable uint group = (event.state >> 13) & 3;
     if (group > 1)
@@ -309,7 +312,7 @@ private KeySym shortcutKeysym(XKeyEvent * event, KeySym ks) {
     KeySym unshifted = XLookupKeysym(event, group * 2);
     if (unshifted > 0xFF) // Russian layout etc.: Xlib took ks from the Latin one
         unshifted = XLookupKeysym(event, 0);
-    return shortcutKeysym(ks, unshifted, event.state);
+    return shortcutKeysym(ks, unshifted, event.state | forcedState);
 }
 
 @safe unittest {
@@ -1441,6 +1444,15 @@ class X11Window : DWindow {
     override @property DWindow parentWindow() {
         return _parent;
     }
+
+    // a key that types text comes only as text, see KeyPress in processXEvent()
+    override protected @property bool sendsTextAfterKeyDown() const {
+        return false;
+    }
+
+    /// the keysym sent with the KeyDown of a key, by its X11 key code: the KeyUp has the same one, also if a modifier was
+    /// released before and the key means another character now (#1486)
+    private uint[uint] _downKeysyms;
 
     private bool _isActive;
     override protected void handleWindowActivityChange(bool isWindowActive) {
@@ -2604,10 +2616,20 @@ class X11Platform : Platform {
                     debug(x11) Log.d("X11: KeyPress event bytes=", txt.length, " text=", txt, " dtext=", dtext);
                     // Xlib turns only some keys into control characters with Ctrl; the others keep their text, but
                     // are shortcuts too (#1459). Key code 0: text of an input method
-                    if (dtext.length && (!isCtrlShortcut(event.xkey.state) || event.xkey.keycode == 0)) {
+                    immutable bool isText = dtext.length && (!isCtrlShortcut(event.xkey.state) || event.xkey.keycode == 0);
+                    // the second key of a shortcut may be one that types text: the same key as with Ctrl, so Shift+/, not
+                    // Shift+?; in other layouts than Latin ones by its key in the first group, as Xlib does (#1486)
+                    immutable bool latin = ks <= 0xFF || (ks >= 0xFE00 && ks <= 0xFFFF); // or a function or number pad key
+                    KeySym stepKeysym = latin ? shortcutKeysym(&event.xkey, ks, ControlMask) : XLookupKeysym(&event.xkey, 0);
+                    if (isText && event.xkey.keycode != 0 && w.isShortcutStepKey(w.convertKeyCode(cast(uint)stepKeysym))) {
+                        w._downKeysyms[event.xkey.keycode] = cast(uint)stepKeysym;
+                        w.processKeyEvent(KeyAction.KeyDown, cast(uint)stepKeysym, event.xkey.state);
+                    } else if (isText) {
                         w.processTextInput(dtext, event.xkey.state);
                     } else {
-                        w.processKeyEvent(KeyAction.KeyDown, cast(uint)shortcutKeysym(&event.xkey, ks),
+                        immutable keysym = cast(uint)shortcutKeysym(&event.xkey, ks);
+                        w._downKeysyms[event.xkey.keycode] = keysym;
+                        w.processKeyEvent(KeyAction.KeyDown, keysym,
                             //event.xkey.keycode,
                             event.xkey.state);
                     }
@@ -2622,7 +2644,12 @@ class X11Platform : Platform {
                     char[100] buf;
                     KeySym ks;
                     XLookupString(&event.xkey, buf.ptr, buf.length - 1, &ks, &compose);
-                    w.processKeyEvent(KeyAction.KeyUp, cast(uint)shortcutKeysym(&event.xkey, ks),
+                    uint keysym = cast(uint)shortcutKeysym(&event.xkey, ks);
+                    if (auto down = event.xkey.keycode in w._downKeysyms) {
+                        keysym = *down;
+                        w._downKeysyms.remove(event.xkey.keycode);
+                    }
+                    w.processKeyEvent(KeyAction.KeyUp, keysym,
                         //event.xkey.keycode,
                         event.xkey.state);
                 } else {
@@ -3165,6 +3192,8 @@ extern(C) int DLANGUImain(string[] args)
         Log.e("Cannot open X11 display");
         return 1;
     }
+    // else a held first key of a shortcut would be its second one, too (#1486)
+    XkbSetDetectableAutoRepeat(x11display, 1, null);
     // PropertyNotify for the root window of screen 0, where RESOURCE_MANAGER is: desktop settings such as Xft.dpi
     // changed (#1162); before reading them, so that no change is missed. It comes for every root property change
     // (window managers change some on each focus change; the clipboard buffer of setClipboardText() is there too),
