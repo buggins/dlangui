@@ -292,7 +292,7 @@ private KeySym shortcutKeysym(KeySym ks, KeySym unshifted, uint state) @safe pur
         return ks;
     if (ks <= 0x20 || ks > 0xFF || isAlphaNum(cast(dchar)ks))
         return ks;
-    switch (ks) { // see convertKeyCode()
+    switch (ks) { // characters shortcuts are known to use; others, like `+`, are taken as their unshifted key
         case '/', ',', '.', '[', ']':
             return ks;
         default:
@@ -1997,18 +1997,31 @@ class X11Window : DWindow {
                 return KeyCode.RSHIFT;
             case XK_Alt_R:
                 return KeyCode.RALT;
-            case XK_slash:
             case XK_KP_Divide:
                 return KeyCode.KEY_DIVIDE;
-            case XK_comma:
-                return KeyCode.KEY_COMMA;
-            case XK_period:
-                return KeyCode.KEY_PERIOD;
-            case XK_bracketleft:
-                return KeyCode.KEY_BRACKETOPEN;
-            case XK_bracketright:
-                return KeyCode.KEY_BRACKETCLOSE;
+            case XK_KP_Multiply:
+                return KeyCode.KEY_MULTIPLY;
+            case XK_KP_Add:
+                return KeyCode.KEY_ADD;
+            case XK_KP_Subtract:
+                return KeyCode.KEY_SUBTRACT;
+            case XK_KP_0: .. case XK_KP_9:
+                return KeyCode.NUM_0 + (keyCode - XK_KP_0);
+            case XK_KP_Decimal:
+            case XK_KP_Separator:
+                return KeyCode.DECIMAL;
+            case XK_Pause:
+                return KeyCode.PAUSE;
+            case XK_Caps_Lock:
+                return KeyCode.CAPS;
+            case XK_Num_Lock:
+                return KeyCode.NUMLOCK;
+            case XK_Scroll_Lock:
+                return KeyCode.SCROLL;
             default:
+                // keysyms of Latin-1 characters are their codes
+                if (uint code = keyCodeOfChar(keyCode))
+                    return code;
                 return 0x10000 | keyCode;
         }
     }

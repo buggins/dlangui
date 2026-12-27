@@ -903,7 +903,7 @@ class Console {
                                     flags |= KeyFlag.Control | KeyFlag.RControl;
                                 if (keyState & SHIFT_PRESSED)
                                     flags |= KeyFlag.Shift;
-                                keyCode = cast(KeyCode)record.KeyEvent.wVirtualKeyCode;
+                                keyCode = cast(KeyCode)keyCodeOfVirtualKey(record.KeyEvent.wVirtualKeyCode);
                                 dchar ch = record.KeyEvent.UnicodeChar;
                                 handleKeyEvent(new KeyEvent(action, keyCode, flags));
                                 if (action == KeyAction.KeyDown && ch) {
@@ -1289,7 +1289,9 @@ ConsoleKey parseConsoleKey(string s) pure @safe {
     } else if (ch >= '0' && ch <= '9') {
         res.keyCode = KeyCode.KEY_0 + (ch - '0');
     } else {
-        res.keyCode = 0x400000 | ch;
+        res.keyCode = keyCodeOfChar(ch);
+        if (!res.keyCode)
+            res.keyCode = 0x400000 | ch;
     }
     return res;
 }
@@ -1476,6 +1478,7 @@ private int csiSs3Key(char letter) pure nothrow @safe @nogc {
     check("\x13", KeyCode.KEY_S, KeyFlag.Control); // Ctrl+S
     check("\x03", KeyCode.KEY_C, KeyFlag.Control); // Ctrl+C
     check("ж", 0x400000 | 'ж', 0, "ж");
+    check(",", KeyCode.KEY_COMMA, 0, ",");
     // Alt+key, ESC + digit = F-key
     check("\x1bf", KeyCode.KEY_F, KeyFlag.Alt);
     check("\x1bX", KeyCode.KEY_X, KeyFlag.Shift | KeyFlag.Alt);
