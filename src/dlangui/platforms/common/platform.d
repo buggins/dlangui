@@ -299,6 +299,14 @@ interface OnWindowActivityHandler {
     bool onWindowActivityChange(Window window, bool isWindowActive);
 }
 
+/// Listener for the steps of shortcuts like Ctrl+K Ctrl+C
+interface OnShortcutStepHandler {
+    /// Called when the first step was pressed and the window waits for the second one, `waiting` true, and when the
+    /// waiting is over, `waiting` false: before the action of the shortcut runs, or if there is none. An application can
+    /// show `firstStep.label` in its status line
+    void onShortcutStep(Window window, Accelerator firstStep, bool waiting);
+}
+
 /// Window main widget changing signal listener
 interface OnMainWidgetChange
 {
@@ -1445,6 +1453,8 @@ class Window : CustomEventTarget {
             _focusedWidget = null;
         if (newFocus !is null && !isChild(newFocus))
             return _focusedWidget;
+        if (newFocus !is _focusedWidget)
+            cancelShortcutStep();
         Widget oldFocus = _focusedWidget;
         auto targetState = State.Focused;
         if(reason == FocusReason.TabFocus)
@@ -1567,6 +1577,7 @@ class Window : CustomEventTarget {
 
     protected void handleWindowActivityChange(bool isWindowActive) {
         if (isWindowActive) {
+            _stepText = false;
             applyFocus();
             // watched files are checked now, not at the next poll: e.g. editors without the focus (#1307); not in
             // manual mode, where the application polls (a synchronous scan of all watched paths)
@@ -1574,6 +1585,7 @@ class Window : CustomEventTarget {
             if (FileWatchService.hasInstance && FileWatchService.instance.mode == FileWatchMode.thread)
                 FileWatchService.instance.checkNow();
         } else {
+            forgetShortcutKeys(); // their releases go to another window
             removeFocus();
         }
         if (windowActivityChanged.assigned)
@@ -1604,9 +1616,208 @@ class Window : CustomEventTarget {
         // as dispatchKeyEvent(): no empty text and no control characters
         if (event.action == KeyAction.Text && (!event.text.length || event.text[0] < ' ' || event.text[0] == 0x7F))
             return false;
+        if (handleShortcutSteps(event))
+            return true;
+        return dispatchToKeyTracking(event);
+    }
+
+    private bool dispatchToKeyTracking(KeyEvent event) {
         PopupWidget modal = modalPopup();
         Widget root = modal ? modal : _mainWidget;
         return root !is null && dispatchKeyEvent(root, event);
+    }
+
+    /// Shortcuts with two steps, like Ctrl+K Ctrl+C (#1486): the window waits for the second key after the first one.
+    /// Handlers show it, e.g. in the status line
+    Signal!OnShortcutStepHandler shortcutStep;
+
+    /// the first step, as pressed, while the window waits for the second one; else keyCode is 0
+    private Accelerator _firstStep;
+    /// ditto, as the shortcut has it: Ctrl, not the left Ctrl; for `shortcutStep`
+    private Accelerator _firstStepOfShortcut;
+    /// the modal popup at the first step
+    private PopupWidget _firstStepModal;
+    /// keys of the steps that aren't released yet: they may repeat, and widgets don't get their release, e.g. a button
+    /// that of Space
+    private uint[] _stepKeys;
+    /// the text of a key of a step may come next
+    private bool _stepText;
+    /// set while the backend sends a key that isn't pressed by the user, e.g. to paste
+    package(dlangui) bool _ignoreShortcutSteps;
+    /// Alt was held for a step: its release doesn't open the main menu
+    private bool _stepAlt;
+
+    /// true if the first step of a shortcut was pressed and the window waits for the second one
+    @property bool waitsForShortcutStep() const {
+        return _firstStep.keyCode != 0;
+    }
+
+    /// Ends the waiting for the second step of a shortcut, if there is one
+    void cancelShortcutStep() {
+        if (!waitsForShortcutStep)
+            return;
+        _firstStep = Accelerator.init;
+        _firstStepModal = null;
+        if (shortcutStep.assigned)
+            shortcutStep(this, _firstStepOfShortcut, false);
+    }
+
+    /// ditto; also forgets which keys are held. Not that the text of a key may come: on Win32 it is already on its way
+    /// when the action of the shortcut opens another window
+    package(dlangui) void forgetShortcutKeys() {
+        _stepKeys = null;
+        _stepAlt = false;
+        cancelShortcutStep();
+    }
+
+    /// true if the next key event of the key belongs to a shortcut with two steps: for backends that otherwise send only
+    /// text for a key
+    bool isShortcutStepKey(uint keyCode) const {
+        import std.algorithm.searching : canFind;
+        return waitsForShortcutStep || _stepKeys.canFind(keyCode);
+    }
+
+    /// false if the backend doesn't send a KeyDown for a key that types text
+    protected @property bool sendsTextAfterKeyDown() const {
+        return true;
+    }
+
+    /// calls `dg` for the widgets that can have an action for a key, in the order they get key events, until it returns
+    /// true; returns the last result
+    private bool forEachKeyActionWidget(scope bool delegate(Widget) dg) {
+        PopupWidget modal = modalPopup();
+        Widget root = modal ? modal : _mainWidget;
+        Widget focus = focusedWidget;
+        if (!modal || modal.isChild(focus)) {
+            while (focus) {
+                Widget parent = focus.focusGroup ? null : focus.parent;
+                if (dg(focus))
+                    return true;
+                if (focus is root)
+                    return false;
+                focus = parent;
+            }
+        }
+        return root !is null && dg(root);
+    }
+
+    /// Handles the keys of shortcuts with two steps; returns true if the event belongs to one: no widget gets it then
+    private bool handleShortcutSteps(KeyEvent event) {
+        import std.algorithm.mutation : remove;
+        import std.algorithm.searching : canFind, countUntil;
+
+        if (_ignoreShortcutSteps)
+            return false;
+        if (waitsForShortcutStep && modalPopup() !is _firstStepModal)
+            cancelShortcutStep();
+        if (event.action == KeyAction.Text) {
+            if (_stepText)
+                return true;
+            // without a key, e.g. from an input method: not a second step
+            immutable waiting = waitsForShortcutStep;
+            cancelShortcutStep();
+            return waiting;
+        }
+        if (event.action != KeyAction.KeyDown && event.action != KeyAction.KeyUp)
+            return waitsForShortcutStep;
+        immutable uint keyCode = event.keyCode;
+        if (isModifierKey(keyCode)) {
+            if (keyCode != KeyCode.ALT && keyCode != KeyCode.LALT && keyCode != KeyCode.RALT)
+                return false;
+            immutable bool ofStep = _stepAlt || waitsForShortcutStep;
+            _stepAlt = false;
+            return event.action == KeyAction.KeyUp && ofStep;
+        }
+        if (event.action == KeyAction.KeyUp) {
+            immutable ptrdiff_t index = _stepKeys.countUntil(keyCode);
+            if (index < 0)
+                return false;
+            _stepKeys = _stepKeys.remove(index);
+            if (!_stepKeys.length)
+                _stepText = false;
+            dispatchToKeyTracking(event); // the main menu must know that Alt wasn't pressed alone
+            return true;
+        }
+        if (_stepKeys.canFind(keyCode)) { // held: repeats, with its text
+            _stepText = sendsTextAfterKeyDown;
+            return true;
+        }
+        _stepText = false;
+        if (!keyCode)
+            return false;
+
+        void take() {
+            _stepKeys ~= keyCode;
+            _stepText = sendsTextAfterKeyDown;
+            if (event.flags & KeyFlag.Alt)
+                _stepAlt = true;
+        }
+        if (waitsForShortcutStep) {
+            take();
+            immutable pressed = Accelerator(_firstStep.keyCode, _firstStep.keyFlags, keyCode, event.flags);
+            cancelShortcutStep();
+            if (keyCode != KeyCode.ESCAPE) {
+                forEachKeyActionWidget((Widget w) {
+                    Action action = w.findStepsAction(pressed);
+                    return action !is null && w.runKeyAction(action);
+                });
+            }
+            return true;
+        }
+        immutable pressed = Accelerator(keyCode, event.flags);
+        const(Accelerator)[] accelerators;
+        if (!forEachKeyActionWidget((Widget w) {
+            Action action = w.findStepsAction(pressed);
+            if (action !is null)
+                accelerators = action.accelerators;
+            return action !is null;
+        }))
+            return false;
+        warnAboutOneStep(pressed);
+        take();
+        _firstStep = pressed;
+        _firstStepOfShortcut = pressed;
+        foreach (a; accelerators) {
+            if (a.matchesSteps(pressed)) {
+                _firstStepOfShortcut = Accelerator(a.keyCode, a.keyFlags);
+                break;
+            }
+        }
+        _firstStepModal = modalPopup();
+        if (shortcutStep.assigned)
+            shortcutStep(this, _firstStepOfShortcut, true);
+        return true;
+    }
+
+    /// logs once for each key that a shortcut with one step can't be used, because others start with it
+    private void warnAboutOneStep(Accelerator pressed) {
+        static bool[Accelerator] checked;
+        if (pressed in checked)
+            return;
+        checked[pressed] = true;
+        forEachKeyActionWidget((Widget w) {
+            Action action = w.findKeyAction(pressed.keyCode, pressed.keyFlags);
+            if (action is null)
+                return false;
+            Log.w("Shortcut ", pressed.toString, " of action ", actionIdToName(action.id), " (", action.id,
+                ") isn't used: shortcuts with two steps start with it");
+            return true;
+        });
+    }
+
+    /// modifiers and lock keys: they don't end the waiting for the second step
+    private static bool isModifierKey(uint keyCode) {
+        // X11 keys without a KeyCode: AltGr (ISO_Level3_Shift) and its like, Super, Meta, Mode_switch
+        if ((keyCode >= 0x1FE01 && keyCode <= 0x1FE13) || (keyCode >= 0x1FFE1 && keyCode <= 0x1FFEE) || keyCode == 0x1FF7E)
+            return true;
+        switch (keyCode) {
+            case KeyCode.SHIFT, KeyCode.LSHIFT, KeyCode.RSHIFT, KeyCode.CONTROL, KeyCode.LCONTROL, KeyCode.RCONTROL,
+                    KeyCode.ALT, KeyCode.LALT, KeyCode.RALT, KeyCode.LWIN, KeyCode.RWIN, KeyCode.CAPS,
+                    KeyCode.NUMLOCK, KeyCode.SCROLL:
+                return true;
+            default:
+                return false;
+        }
     }
 
     /// dispatch keyboard event
@@ -1634,6 +1845,8 @@ class Window : CustomEventTarget {
             if (ch < ' ' || ch == 0x7F) // filter out control symbols
                 return res;
         }
+        if (handleShortcutSteps(event))
+            return true;
         Widget focus = focusedWidget;
         if (!modal || modal.isChild(focus)) {
             while (focus) {
@@ -1967,6 +2180,8 @@ class Window : CustomEventTarget {
             _lastMouseY = event.y;
         }
         if (actualChange) hideTooltip();
+        if (event.action == MouseAction.ButtonDown)
+            cancelShortcutStep();
 
         PopupWidget modal = modalPopup();
 
@@ -2500,11 +2715,8 @@ unittest {
     assert(missing.backgroundColor == 0x345678);
 }
 
-unittest {
-    // a key tracking event reaches widgets with wantsKeyTracking (MainMenu), not the focused widget (#1240)
-    import dlangui.widgets.styles : useTestTheme;
-    import dlangui.widgets.layouts : VerticalLayout;
-    static class TestWindow : Window {
+version (unittest) {
+    private class TestWindow : Window {
         override void show() {}
         override @property dstring windowCaption() const { return null; }
         override @property void windowCaption(dstring caption) {}
@@ -2512,7 +2724,7 @@ unittest {
         override void invalidate() {}
         override void close() {}
     }
-    static class TestPlatform : Platform { // hasModalWindowsAbove() asks the platform
+    private class TestPlatform : Platform { // hasModalWindowsAbove() asks the platform
         override Window createWindow(dstring windowCaption, Window parent, uint flags = WindowFlag.Resizable,
                 uint width = 0, uint height = 0) { return null; }
         override void closeWindow(Window w) {}
@@ -2523,6 +2735,12 @@ unittest {
         override void requestLayout() {}
         override protected void forEachWindow(scope void delegate(Window) dg) {}
     }
+}
+
+unittest {
+    // a key tracking event reaches widgets with wantsKeyTracking (MainMenu), not the focused widget (#1240)
+    import dlangui.widgets.styles : useTestTheme;
+    import dlangui.widgets.layouts : VerticalLayout;
     // records the text it gets; an editor takes any text, the menu only its hotkey
     static class TextRecorder : Widget {
         bool tracking;
@@ -2566,6 +2784,185 @@ unittest {
     // the normal dispatch gives text to the focused widget first
     assert(window.dispatchKeyEvent(new KeyEvent(KeyAction.Text, 0, KeyFlag.Alt, "щ"d)));
     assert(editor.received == "щ"d);
+}
+
+/// Shortcuts with two steps (#1486)
+unittest {
+    import dlangui.widgets.editors : EditBox;
+    import dlangui.widgets.layouts : VerticalLayout;
+    import dlangui.widgets.testenv : useTestEnvironment;
+
+    enum { KCtrlC = 1_486_101, KC, KAlone, editorKX, disabled, altKD, KEsc, KSpace }
+    enum uint K = KeyCode.KEY_K, D = KeyCode.KEY_D, ctrl = KeyFlag.Control | KeyFlag.LControl, alt = KeyFlag.Alt | KeyFlag.LAlt;
+    static class Frame : VerticalLayout {
+        int[] actions;
+        this() {
+            super("frame");
+            Action shortcut(int id, uint keyCode, uint flags, uint firstFlags = KeyFlag.Control) {
+                return new Action(id, "TEST").addAccelerator(Accelerator(K, firstFlags, keyCode, flags));
+            }
+            acceleratorMap.add([shortcut(KCtrlC, KeyCode.KEY_C, KeyFlag.Control), shortcut(KC, KeyCode.KEY_C, 0),
+                new Action(KAlone, K, KeyFlag.Control), shortcut(disabled, KeyCode.KEY_D, 0),
+                shortcut(altKD, KeyCode.KEY_D, KeyFlag.Alt, KeyFlag.Alt), shortcut(KSpace, KeyCode.SPACE, 0),
+                shortcut(KEsc, KeyCode.ESCAPE, 0)]); // never runs: Esc ends the waiting
+        }
+        override bool handleActionStateRequest(const Action a) {
+            if (a.id != disabled)
+                return false;
+            a.state = ACTION_STATE_DISABLE;
+            return true;
+        }
+        override bool handleAction(const Action a) {
+            if (a.id < KCtrlC || a.id > KSpace)
+                return false;
+            actions ~= a.id;
+            return true;
+        }
+    }
+    // the main menu: sees the keys the focused widget doesn't take
+    static class Tracker : Widget {
+        uint[] released;
+        override @property bool wantsKeyTracking() { return true; }
+        override bool onKeyEvent(KeyEvent event) {
+            if (event.action == KeyAction.KeyUp)
+                released ~= event.keyCode;
+            return false;
+        }
+    }
+    auto _ = useTestEnvironment();
+    Platform savedPlatform = Platform._instance;
+    auto testPlatform = new TestPlatform();
+    Platform._instance = testPlatform;
+    scope (exit) {
+        Platform._instance = savedPlatform;
+        destroy(testPlatform);
+    }
+    auto window = new TestWindow();
+    scope (exit) destroy(window);
+    auto frame = new Frame;
+    auto tracker = new Tracker;
+    auto editor = new EditBox("editor");
+    auto other = new EditBox("other");
+    editor.acceleratorMap.add(new Action(editorKX, "TEST")
+        .addAccelerator(Accelerator(K, KeyFlag.Control, KeyCode.KEY_X, KeyFlag.Control)));
+    frame.addChildren([tracker, editor, other]);
+    window.mainWidget = frame;
+    window._firstDrawCalled = true;
+    window.setFocus(editor);
+    string[] steps;
+    window.shortcutStep.connect(delegate(Window w, Accelerator firstStep, bool waiting) {
+        assert(w is window && w.waitsForShortcutStep == waiting);
+        steps ~= (waiting ? "wait " : "end ") ~ firstStep.toString;
+    });
+
+    bool send(KeyAction action, uint keyCode, uint flags = 0, dstring text = null) {
+        return window.dispatchKeyEvent(new KeyEvent(action, keyCode, flags, text));
+    }
+    void key(uint keyCode, uint flags = 0, dstring text = null) {
+        send(KeyAction.KeyDown, keyCode, flags);
+        if (text.length)
+            send(KeyAction.Text, 0, flags, text);
+        send(KeyAction.KeyUp, keyCode, flags);
+    }
+    // the actions run since the last call; nothing may be left
+    int[] run() {
+        assert(!window.waitsForShortcutStep && !window._stepKeys.length && !window._stepText);
+        auto res = frame.actions;
+        frame.actions = null;
+        return res;
+    }
+
+    // Ctrl held, or released before the second key; the key's text isn't typed
+    assert(send(KeyAction.KeyDown, KeyCode.LCONTROL, ctrl) || true);
+    key(K, ctrl);
+    assert(window.waitsForShortcutStep && steps == ["wait Ctrl+K"]);
+    key(KeyCode.KEY_C, ctrl);
+    assert(run() == [KCtrlC] && steps == ["wait Ctrl+K", "end Ctrl+K"]);
+    key(K, ctrl);
+    send(KeyAction.KeyUp, KeyCode.LCONTROL);
+    send(KeyAction.KeyDown, KeyCode.LSHIFT, KeyFlag.Shift);
+    send(KeyAction.KeyUp, KeyCode.LSHIFT);
+    foreach (uint modifier; [KeyCode.CAPS, KeyCode.NUMLOCK, KeyCode.LWIN, 0x1FE03, 0x1FFEB]) // the last ones: AltGr, Super of X11
+        key(modifier);
+    assert(window.waitsForShortcutStep); // not ended by modifiers
+    key(KeyCode.KEY_C, 0, "c"d);
+    assert(run() == [KC] && editor.text.length == 0);
+    // of the focused editor
+    key(K, ctrl);
+    key(KeyCode.KEY_X, ctrl);
+    assert(run() == [editorKX]);
+    window.setFocus(other);
+    key(K, ctrl);
+    key(KeyCode.KEY_X, ctrl);
+    window.setFocus(editor);
+    assert(run() == []);
+    // wrong keys do nothing: no text, no action of their own (Ctrl+K, Enter); after them all is as before
+    foreach (wrong; [KeyCode.KEY_Z, KeyCode.RETURN, KeyCode.ESCAPE]) {
+        key(K, ctrl);
+        key(wrong, 0, "z"d);
+        assert(run() == [] && editor.text.length == 0);
+    }
+    key(K, ctrl);
+    key(K, ctrl);
+    assert(run() == []);
+    key(K, ctrl);
+    key(D, 0, "d"d); // a disabled action
+    assert(run() == [] && editor.text.length == 0);
+    key(KeyCode.KEY_A, 0, "a"d);
+    assert(run() == [] && editor.text == "a"d);
+    // held keys: the first one isn't its own second one, the second one runs the action once
+    foreach (i; 0 .. 3)
+        send(KeyAction.KeyDown, K, ctrl);
+    assert(window.waitsForShortcutStep);
+    send(KeyAction.KeyUp, K, ctrl);
+    foreach (i; 0 .. 3) {
+        send(KeyAction.KeyDown, KeyCode.KEY_C);
+        send(KeyAction.Text, 0, 0, "c"d);
+    }
+    // the next key before the release of the second one
+    send(KeyAction.KeyDown, KeyCode.KEY_B);
+    send(KeyAction.Text, 0, 0, "b"d);
+    send(KeyAction.KeyUp, KeyCode.KEY_C);
+    assert(run() == [KC] && editor.text == "ab"d);
+    // text without a key ends the waiting
+    key(K, ctrl);
+    send(KeyAction.Text, 0, 0, "x"d);
+    assert(run() == [] && editor.text == "ab"d);
+    // so do another focus, an inactive window and a click
+    key(K, ctrl);
+    window.setFocus(other);
+    assert(run() == []);
+    send(KeyAction.KeyDown, K, ctrl);
+    window.handleWindowActivityChange(false);
+    window.handleWindowActivityChange(true);
+    assert(run() == []);
+    // the action opens another window: the text of its key still comes (Win32)
+    window.setFocus(editor);
+    key(K, ctrl);
+    send(KeyAction.KeyDown, KeyCode.KEY_C);
+    window.handleWindowActivityChange(false);
+    send(KeyAction.Text, 0, 0, "c"d);
+    window.handleWindowActivityChange(true);
+    assert(run() == [KC] && editor.text == "ab"d);
+    key(K, ctrl);
+    window.dispatchMouseEvent(new MouseEvent(MouseAction.ButtonDown, MouseButton.Left, MouseFlag.LButton, 1000, 1000, 0));
+    assert(run() == []);
+    assert(steps.length % 2 == 0);
+    // Alt: the main menu sees the release of the key, but not of Alt, which would open it
+    tracker.released = null;
+    send(KeyAction.KeyDown, KeyCode.LALT, alt);
+    key(K, alt);
+    assert(tracker.released == [K]);
+    assert(window.dispatchKeyTrackingEvent(new KeyEvent(KeyAction.Text, 0, KeyFlag.Alt, "л"d)));
+    assert(!window.waitsForShortcutStep); // text without a key
+    key(K, alt);
+    key(KeyCode.KEY_D, alt);
+    send(KeyAction.KeyUp, KeyCode.LALT);
+    assert(run() == [altKD]);
+    assert(tracker.released == [K, K, D]);
+    send(KeyAction.KeyDown, KeyCode.LALT, alt);
+    send(KeyAction.KeyUp, KeyCode.LALT);
+    assert(tracker.released[$ - 1] == KeyCode.LALT); // alone
 }
 
 /**

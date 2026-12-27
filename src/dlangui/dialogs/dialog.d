@@ -151,6 +151,15 @@ class Dialog : VerticalLayout {
         return super.findKeyAction(keyCode, flags);
     }
 
+    /// ditto, for shortcuts with two steps
+    override Action findStepsAction(const Accelerator pressed) {
+        foreach (a; _buttonActions) {
+            if (a.checkSteps(pressed))
+                return a.clone;
+        }
+        return super.findStepsAction(pressed);
+    }
+
     /// Custom handling of actions
     override bool handleAction(const Action action) {
         foreach(const Action a; _buttonActions)

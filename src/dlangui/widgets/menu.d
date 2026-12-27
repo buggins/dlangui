@@ -98,6 +98,17 @@ class MenuItem {
         return null;
     }
 
+    /// map the keys of a shortcut with two steps to an action, see `Widget.findStepsAction()`
+    Action findStepsAction(const Accelerator pressed) {
+        if (_action && _action.checkSteps(pressed))
+            return _action;
+        foreach (i; 0 .. subitemCount) {
+            if (Action a = subitem(i).findStepsAction(pressed))
+                return a;
+        }
+        return null;
+    }
+
     @property MenuItemType type() const {
         if (id == SEPARATOR_ACTION_ID)
             return MenuItemType.Separator;
@@ -1131,6 +1142,11 @@ class MenuWidgetBase : ListWidget {
             return null;
         Action action = _item.findKeyAction(keyCode, flags);
         return action;
+    }
+
+    /// ditto, for shortcuts with two steps
+    override Action findStepsAction(const Accelerator pressed) {
+        return _item ? _item.findStepsAction(pressed) : null;
     }
 
 }

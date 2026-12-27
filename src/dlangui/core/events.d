@@ -40,14 +40,35 @@ enum ActionStateUpdateFlag : uint {
 }
 
 
-/// Keyboard accelerator (key + modifiers)
+/// Keyboard accelerator (key + modifiers), with one step, `Ctrl+C`, or two: `Ctrl+K Ctrl+C` (#1486)
 struct Accelerator {
     /// Key code, usually one of KeyCode enum items
     uint keyCode;
     /// Key flags bit set, usually one of KeyFlag enum items
     uint keyFlags;
+    /// Key code of the second step, 0 if there is only one
+    uint secondKeyCode;
+    /// Key flags of the second step
+    uint secondKeyFlags;
+
+    /// true if two keys are pressed one after the other
+    @property bool hasSecondStep() const {
+        return secondKeyCode != 0;
+    }
+    /// true if both steps match the pressed keys; if `pressed` has only one step, it is compared with the first one.
+    /// False if this one has only one step.
+    bool matchesSteps(const Accelerator pressed) const {
+        return hasSecondStep && keyCode == pressed.keyCode && matchKeyFlags(pressed.keyFlags, keyFlags)
+            && (!pressed.hasSecondStep || (secondKeyCode == pressed.secondKeyCode
+                && matchKeyFlags(pressed.secondKeyFlags, secondKeyFlags)));
+    }
+
     /// Returns accelerator text description
     @property dstring label() const {
+        dstring res = stepLabel(keyCode, keyFlags);
+        return hasSecondStep ? res ~ " "d ~ stepLabel(secondKeyCode, secondKeyFlags) : res;
+    }
+    private static dstring stepLabel(uint keyCode, uint keyFlags) {
         dstring buf;
         version (OSX) {
             static if (true) {
@@ -110,6 +131,10 @@ struct Accelerator {
 
     /// Serializes accelerator text description
     @property string toString() const {
+        string res = stepText(keyCode, keyFlags);
+        return hasSecondStep ? res ~ " " ~ stepText(secondKeyCode, secondKeyFlags) : res;
+    }
+    private static string stepText(uint keyCode, uint keyFlags) {
         char[] buf;
         // ctrl
         if ((keyFlags & KeyFlag.LControl) == KeyFlag.LControl && (keyFlags & KeyFlag.RControl) == KeyFlag.RControl)
@@ -150,8 +175,21 @@ struct Accelerator {
         buf ~= keyName(keyCode);
         return cast(string)buf;
     }
-    /// Parses the text form of an accelerator, as written by `toString()`: `Ctrl+Shift+A`; false if it isn't one
+    /// Parses the text form of an accelerator, as written by `toString()`: `Ctrl+Shift+A` or `Ctrl+K Ctrl+C`; false if
+    /// it isn't one
     bool parse(string s) {
+        this = Accelerator.init;
+        s = s.strip;
+        Accelerator res;
+        if (!parseStep(s, res.keyCode, res.keyFlags))
+            return false;
+        if (s.length && (!parseStep(s, res.secondKeyCode, res.secondKeyFlags) || s.length))
+            return false;
+        this = res;
+        return true;
+    }
+    /// parses one key with its modifiers and removes it from the start of `s`, with the spaces behind it
+    private static bool parseStep(ref string s, out uint keyCode, out uint keyFlags) {
         static struct Modifier {
             string prefix;
             uint flag;
@@ -162,9 +200,6 @@ struct Accelerator {
             Modifier("Shift+", KeyFlag.Shift), Modifier("LShift+", KeyFlag.LShift), Modifier("RShift+", KeyFlag.RShift),
             Modifier("Menu+", KeyFlag.Menu), Modifier("LMenu+", KeyFlag.LMenu), Modifier("RMenu+", KeyFlag.RMenu),
         ];
-        keyCode = 0;
-        keyFlags = 0;
-        s = s.strip;
         for (bool found = true; found;) {
             found = false;
             foreach (ref m; modifiers) {
@@ -175,7 +210,11 @@ struct Accelerator {
                 }
             }
         }
-        keyCode = parseKeyName(s);
+        size_t end; // names have no spaces
+        while (end < s.length && s[end] != ' ' && s[end] != '\t')
+            end++;
+        keyCode = parseKeyName(s[0 .. end]);
+        s = s[end .. $].strip;
         return keyCode != 0;
     }
 }
@@ -472,6 +511,11 @@ class Action {
         _accelerators ~= Accelerator(keyCode, keyFlags);
         return this;
     }
+    /// adds one more accelerator, maybe with two steps
+    Action addAccelerator(Accelerator accelerator) {
+        _accelerators ~= accelerator;
+        return this;
+    }
     /// adds one more accelerator only if platform is OSX
     Action addMacAccelerator(uint keyCode, uint keyFlags = 0) {
         version (OSX) {
@@ -487,10 +531,18 @@ class Action {
         }
         return this;
     }
-    /// returns true if accelerator matches provided key code and flags
+    /// returns true if accelerator matches provided key code and flags; those with two steps don't
     bool checkAccelerator(uint keyCode, uint keyFlags) const {
         foreach(a; accelerators) {
-            if (a.keyCode == keyCode && matchKeyFlags(keyFlags, a.keyFlags))
+            if (!a.hasSecondStep && a.keyCode == keyCode && matchKeyFlags(keyFlags, a.keyFlags))
+                return true;
+        }
+        return false;
+    }
+    /// returns true if an accelerator with two steps matches the pressed keys, see `Accelerator.matchesSteps()`
+    bool checkSteps(const Accelerator pressed) const {
+        foreach(a; accelerators) {
+            if (a.matchesSteps(pressed))
                 return true;
         }
         return false;
@@ -563,6 +615,8 @@ __gshared Action ACTION_SEPARATOR = new Action(SEPARATOR_ACTION_ID);
 /// Follows later changes by `setActionAccelerators()`, `resetActionAccelerators()` and `clearActionAcceleratorsMap()`.
 struct ActionMap {
     protected Action[Accelerator] _map;
+    /// those of the actions in `_map` that have an accelerator with two steps
+    private Action[] _twoStepActions;
     /// all actions, in the order they were added
     private Action[] _actions;
     /// value of `actionAcceleratorsRevision` the map was built with
@@ -597,6 +651,8 @@ struct ActionMap {
                     Log.d("Shortcut ", acc.toString, " of action ", actionIdToName(other.id), " is used for ", actionIdToName(a.id));
             }
             _map[acc] = a;
+            if (acc.hasSecondStep && (!_twoStepActions.length || _twoStepActions[$ - 1] !is a))
+                _twoStepActions ~= a;
         }
     }
 
@@ -606,6 +662,7 @@ struct ActionMap {
             return;
         _revision = actionAcceleratorsRevision;
         _map = null;
+        _twoStepActions = null;
         foreach (a; _actions)
             addToMap(a);
     }
@@ -643,6 +700,17 @@ struct ActionMap {
                 if (p.checkAccelerator(keyCode, flags))
                     return *p;
             }
+        }
+        return null;
+    }
+
+    /// Finds an action by the keys of an accelerator with two steps, or by only the first one, see
+    /// `Accelerator.matchesSteps()`; null if not found (#1486)
+    Action findBySteps(const Accelerator pressed) {
+        update();
+        foreach_reverse (a; _twoStepActions) {
+            if (a.checkSteps(pressed))
+                return a;
         }
         return null;
     }
@@ -1891,6 +1959,51 @@ void registerActionEnum(T)() if (is(T == enum)) {
         actionIdToNameMap[memberValues[i]] = memberNames[i];
         actionNameToIdMap[memberNames[i]] = memberValues[i];
     }
+}
+
+/// Accelerators with two steps: text form and lookup (#1486)
+unittest {
+    enum K = Accelerator(KeyCode.KEY_K, KeyFlag.Control);
+    enum KCtrlC = Accelerator(KeyCode.KEY_K, KeyFlag.Control, KeyCode.KEY_C, KeyFlag.Control);
+    enum KC = Accelerator(KeyCode.KEY_K, KeyFlag.Control, KeyCode.KEY_C, 0);
+    static Accelerator parsed(string s) {
+        Accelerator a = K;
+        immutable ok = a.parse(s);
+        assert(ok == (a != Accelerator.init), s);
+        return a;
+    }
+    assert(KCtrlC.toString == "Ctrl+K Ctrl+C" && KC.toString == "Ctrl+K C" && K.toString == "Ctrl+K");
+    version (OSX) {} else
+        assert(KCtrlC.label == "Ctrl+K Ctrl+C"d);
+    assert(parsed("Ctrl+K Ctrl+C") == KCtrlC && parsed(" Ctrl+ K   Ctrl+ C ") == KCtrlC && parsed("Ctrl+K c") == KC);
+    assert(parsed(`Ctrl+ "+" Ctrl+ "-"`) == Accelerator(KeyCode.ADD, KeyFlag.Control, KeyCode.SUB, KeyFlag.Control));
+    assert(parsed("Ctrl+K") == K);
+    foreach (wrong; ["Ctrl+K Ctrl+", "Ctrl+K NoSuchKey", "Ctrl+K C C", "NoSuchKey Ctrl+C", "Ctrl+K , ,", "Ctrl + K"])
+        assert(parsed(wrong) == Accelerator.init, wrong);
+
+    enum { first = 1_486_001, second }
+    ActionMap map;
+    map.add(new Action(first, "FIRST").addAccelerator(KCtrlC));
+    map.add([new Action(second, "SECOND").addAccelerator(KC).addAccelerator(KeyCode.F2)]);
+    int found(Accelerator pressed) {
+        Action a = map.findBySteps(pressed);
+        return a ? a.id : 0;
+    }
+    // the backends also tell which Ctrl it is
+    enum ctrl = KeyFlag.Control | KeyFlag.LControl;
+    assert(found(Accelerator(KeyCode.KEY_K, ctrl)) && !found(Accelerator(KeyCode.KEY_K, 0)));
+    assert(!found(Accelerator(KeyCode.F2, 0)) && !found(Accelerator(KeyCode.KEY_C, ctrl)));
+    assert(found(Accelerator(KeyCode.KEY_K, ctrl, KeyCode.KEY_C, ctrl)) == first);
+    assert(found(Accelerator(KeyCode.KEY_K, ctrl, KeyCode.KEY_C, 0)) == second);
+    assert(!found(Accelerator(KeyCode.KEY_K, ctrl, KeyCode.KEY_C, KeyFlag.Shift)));
+    assert(!found(Accelerator(KeyCode.KEY_K, ctrl, KeyCode.KEY_X, ctrl)));
+    // not one of one step
+    assert(map.findByKey(KeyCode.KEY_K, ctrl) is null && map.findByKey(KeyCode.KEY_C, ctrl) is null);
+    assert(map.findByKey(KeyCode.F2, 0).id == second);
+    scope (exit)
+        resetActionAccelerators(first);
+    setActionAccelerators(first, null);
+    assert(!found(Accelerator(KeyCode.KEY_K, ctrl, KeyCode.KEY_C, ctrl)) && found(Accelerator(KeyCode.KEY_K, ctrl)));
 }
 
 /// Overrides of accelerators: another one, none, and back to the default; also for actions already in a map (#1485)
