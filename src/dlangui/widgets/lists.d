@@ -1833,27 +1833,12 @@ unittest {
 // a left or a right button press focuses the list and selects the item under the pointer, the right one before the
 // context menu is shown; a move without a button or with the right one held doesn't select (#1315)
 unittest {
-    import dlangui.widgets.styles : useTestTheme;
-    auto _ = useTestTheme();
-    // ScrollBar.measure() loads images, and unittests have no image cache: a scrollbar of a fixed size instead
-    static class TestScrollBar : ScrollBar {
-        this() {
-            super("listscroll", Orientation.Vertical);
-        }
-        override void measure(int parentWidth, int parentHeight) {
-            measuredContent(parentWidth, parentHeight, 16, 100);
-        }
-    }
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
     static class TestList : ListWidget {
         int focusRequests; // setFocus() does nothing without a window
         this() {
             super("list");
-            removeChild(_scrollbar);
-            destroy(_scrollbar);
-            _scrollbar = new TestScrollBar();
-            _scrollbar.visibility = Visibility.Gone;
-            _scrollbar.scrollEvent = &onScrollEvent;
-            addChild(_scrollbar);
         }
         override Widget setFocus(FocusReason reason = FocusReason.Unspecified) {
             focusRequests++;

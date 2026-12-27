@@ -2564,15 +2564,9 @@ class StringGridWidget : StringGridWidgetBase {
 // in-place editing (#1372): enabled by cellEditEnd, refused cells, Enter applies (or keeps the editor open), Escape
 // and focus loss cancel, F2 starts, a resize cancels, the editor is drawn over its cell
 unittest {
-    import dlangui.widgets.styles : useTestTheme;
-    import dlangui.graphics.fonts : FontManager;
+    import dlangui.widgets.testenv : useTestEnvironment;
     import dlangui.graphics.drawbuf : ColorDrawBuf;
-    import dlangui.widgets.tree : TreeTestFonts;
-    if (FontManager.instance !is null)
-        return; // the editor needs a font manager: the test's own (it would leak a set one)
-    FontManager.instance = new TreeTestFonts.TestFontManager;
-    scope(exit) FontManager.instance = null;
-    auto _ = useTestTheme();
+    auto _ = useTestEnvironment();
 
     auto grid = new StringGridWidget("grid");
     scope(exit) destroy(grid);
@@ -2850,7 +2844,6 @@ unittest {
     grid.fixedRows = 0;
 
     // the scrollbars follow a change of the fixed or header rows without a new layout
-    // no measure(): scrollbars load their images there, and unittests have no image cache
     grid.layout(Rect(0, 0, 300, 200));
     immutable int range = grid.vscrollbar.maxValue - grid.vscrollbar.minValue;
     grid.fixedRows = 10;
@@ -2876,7 +2869,6 @@ unittest {
     grid.resize(5, 100);
     grid.fixedCols = 2; // with the row header: 3 non-scrolling columns, 1 non-scrolling row
     assert(grid.nonScrollCols == 3 && grid.nonScrollRows == 1);
-    // no measure(): scrollbars load their images there, and unittests have no image cache
     // about 10 rows high, in pixels or console cells (#1030)
     grid.layout(Rect(0, 0, 300, 10 * grid.defRowHeight));
     assert(grid.scrollRow == 1);
@@ -2929,7 +2921,7 @@ unittest {
         grid.resize(3, 3);
         grid.setColWidth(grid.headerCols, 100);
         grid.setRowHeight(grid.headerRows, 21);
-        void relayout() { grid.layout(Rect(0, 0, 500, 300)); } // no measure(): no image cache for scrollbars
+        void relayout() { grid.layout(Rect(0, 0, 500, 300)); }
         relayout();
         overrideScreenDPI = 120;
         relayout();
@@ -2996,7 +2988,6 @@ unittest {
         grid.headerRows = headerAndFixed ? 1 : 0;
         grid.fixedRows = headerAndFixed ? 2 : 0;
         grid.resize(3, 1000);
-        // no measure(): scrollbars load their images there, and unittests have no image cache
         grid.layout(Rect(0, 0, 300, 10 * grid.defRowHeight));
         foreach (scrollRows; [0, 1, 497, 990]) {
             grid.scrollTo(0, 0);

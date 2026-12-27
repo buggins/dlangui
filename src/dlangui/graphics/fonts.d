@@ -1162,7 +1162,8 @@ class Font : RefCountedObject {
 
 unittest {
     // kerning in measureText (#863): a pair moves the second character, and the boundary between them
-    static class KerningTestFont : Font {
+    import dlangui.graphics.testfonts : TestFont;
+    static class KerningTestFont : TestFont {
         Glyph[dchar] _glyphs;
         this() {
             foreach (ch, w; ['T': 10, 'o': 8, 'A': 10, 'V': 10, ' ': 4, 'i': 3, 'M': 12]) {
@@ -1186,18 +1187,7 @@ unittest {
             l.widthPixels = 7; l.widthScaled = 7 * 64;
             _glyphs['l'] = l;
         }
-        override @property int size() { return 12; }
-        override @property int height() { return 14; }
-        override @property int weight() { return 400; }
-        override @property int baseline() { return 11; }
-        override @property bool italic() { return false; }
-        override @property string face() { return "test"; }
-        override @property FontFamily family() { return FontFamily.SansSerif; }
-        override @property bool isNull() { return false; }
         override Glyph * getCharGlyph(dchar ch, bool withImage = true) { return ch in _glyphs; }
-        override void checkpoint() {}
-        override void cleanup() {}
-        override void clearGlyphCache() {}
         override @property bool allowKerning() { return true; }
         override int getKerningOffset(dchar prevChar, dchar currentChar) {
             if (prevChar == 'T' && currentChar == 'o') return -3 * 64;
@@ -1224,7 +1214,8 @@ unittest {
 
 unittest {
     // textSize() cache per font instance (#888)
-    static class TextSizeTestFont : Font {
+    import dlangui.graphics.testfonts : TestFont;
+    static class TextSizeTestFont : TestFont {
         int measures; // calls of measureText
         int glyphWidth = 5;
         Glyph _glyph;
@@ -1232,22 +1223,11 @@ unittest {
             _glyph.blackBoxX = 4;
             _glyph.blackBoxY = 8;
         }
-        override @property int size() { return 12; }
-        override @property int height() { return 14; }
-        override @property int weight() { return 400; }
-        override @property int baseline() { return 11; }
-        override @property bool italic() { return false; }
-        override @property string face() { return "test"; }
-        override @property FontFamily family() { return FontFamily.SansSerif; }
-        override @property bool isNull() { return false; }
         override Glyph * getCharGlyph(dchar ch, bool withImage = true) {
             _glyph.widthPixels = cast(ubyte)(ch == 'i' ? 2 : glyphWidth);
             _glyph.widthScaled = cast(ushort)(_glyph.widthPixels << 6);
             return &_glyph;
         }
-        override void checkpoint() {}
-        override void cleanup() {}
-        override void clearGlyphCache() {}
         override int measureText(const dchar[] text, ref int[] widths, int maxWidth = MAX_WIDTH_UNSPECIFIED, int tabSize = 4, int tabOffset = 0, uint textFlags = 0) {
             measures++;
             return super.measureText(text, widths, maxWidth, tabSize, tabOffset, textFlags);
@@ -1271,7 +1251,7 @@ unittest {
     // full cache is cleared
     foreach (i; 0 .. Font.TEXT_SIZE_CACHE_MAX_ITEMS + 10)
         font.textSize(to!dstring(i));
-    assert(font._textSizeCache.length <= Font.TEXT_SIZE_CACHE_MAX_ITEMS);
+    assert((cast(Font)font)._textSizeCache.length <= Font.TEXT_SIZE_CACHE_MAX_ITEMS);
     destroy(font);
 }
 
@@ -1327,34 +1307,15 @@ unittest {
 
 unittest {
     // fallback font lists and the font cache GC (#888)
-    static class GCTestFont : Font {
+    import dlangui.graphics.testfonts : TestFont, TestFontManager;
+    static class GCTestFont : TestFont {
         static int alive; // instances not destroyed yet
-        string _face;
-        int _size;
-        this(string face, int size) { _face = face; _size = size; alive++; }
+        this(string face, int size) { super(face, size); alive++; }
         ~this() { alive--; }
-        override @property int size() { return _size; }
-        override @property int height() { return _size + 2; }
-        override @property int weight() { return 400; }
-        override @property int baseline() { return _size; }
-        override @property bool italic() { return false; }
-        override @property string face() { return _face; }
-        override @property FontFamily family() { return FontFamily.SansSerif; }
-        override @property bool isNull() { return false; }
-        override Glyph * getCharGlyph(dchar ch, bool withImage = true) { return null; }
-        override void checkpoint() {}
-        override void cleanup() {}
-        override void clearGlyphCache() {}
     }
-    static class GCTestFontManager : FontManager {
-        FontList _fonts;
+    static class GCTestFontManager : TestFontManager {
         string[] _faces = ["A", "B", "C", "D"];
         FontRef _nullFont;
-        ~this() {
-            if (inGCFinalizer()) return; // finalized by the GC: a leak, touch nothing (#975)
-            releaseFallbackFonts();
-            _fonts.clear();
-        }
         override ref FontRef getFont(int size, int weight, bool italic, FontFamily family, string face) {
             string found = findInstalledFace(face);
             if (!found.length)
@@ -1369,10 +1330,6 @@ unittest {
             foreach (f; _faces)
                 res ~= FontFaceProps(f, FontFamily.SansSerif);
             return res;
-        }
-        override void checkpoint() {}
-        override protected void forEachFontList(scope void delegate(ref FontList list) callback) {
-            callback(_fonts);
         }
     }
     if (FontManager.instance !is null)
@@ -1442,16 +1399,14 @@ unittest {
 
 unittest {
     // glyph lookup in fallback fonts (#888)
-    static class LookupTestFont : Font {
+    import dlangui.graphics.testfonts : TestFont, TestFontManager;
+    static class LookupTestFont : TestFont {
         static int alive;
-        string _face;
-        int _size;
         bool _fixed;
         Glyph*[dchar] _glyphs; // characters the font has
         Glyph _missing; // missing glyph
         this(string face, int size) {
-            _face = face;
-            _size = size;
+            super(face, size);
             alive++;
             void add(dchar ch, int width) {
                 Glyph * g = new Glyph;
@@ -1480,14 +1435,6 @@ unittest {
             _missing.widthScaled = 4 << 6;
         }
         ~this() { alive--; }
-        override @property int size() { return _size; }
-        override @property int height() { return _size + 2; }
-        override @property int weight() { return 400; }
-        override @property int baseline() { return _size; }
-        override @property bool italic() { return false; }
-        override @property string face() { return _face; }
-        override @property FontFamily family() { return FontFamily.SansSerif; }
-        override @property bool isNull() { return false; }
         override protected Glyph * getOwnCharGlyph(dchar ch, bool withImage) {
             if (auto p = ch in _glyphs)
                 return *p;
@@ -1501,18 +1448,9 @@ unittest {
             assert(prevChar in _glyphs && currentChar in _glyphs); // only pairs of own glyphs
             return -64; // 1 pixel closer
         }
-        override void checkpoint() {}
-        override void cleanup() {}
-        override void clearGlyphCache() {}
     }
-    static class LookupTestFontManager : FontManager {
-        FontList _fonts;
+    static class LookupTestFontManager : TestFontManager {
         FontRef _nullFont;
-        ~this() {
-            if (inGCFinalizer()) return; // finalized by the GC: a leak, touch nothing (#975)
-            releaseFallbackFonts();
-            _fonts.clear();
-        }
         override ref FontRef getFont(int size, int weight, bool italic, FontFamily family, string face) {
             string found = findInstalledFace(face);
             if (!found.length)
@@ -1525,10 +1463,6 @@ unittest {
         override FontFaceProps[] getFaces() {
             return [FontFaceProps("A", FontFamily.SansSerif), FontFaceProps("B", FontFamily.SansSerif),
                 FontFaceProps("C", FontFamily.SansSerif), FontFaceProps("M", FontFamily.SansSerif)];
-        }
-        override void checkpoint() {}
-        override protected void forEachFontList(scope void delegate(ref FontList list) callback) {
-            callback(_fonts);
         }
     }
     static class RecordingDrawBuf : ColorDrawBuf {
@@ -1551,7 +1485,7 @@ unittest {
         Glyph * g = a.getCharGlyph(0x4E2D);
         assert(LookupTestFont.alive == 2);
         LookupTestFont lb = cast(LookupTestFont)a.fallbackFonts.get(0);
-        assert(lb._face == "B" && g is lb._glyphs[0x4E2D]);
+        assert(lb.face == "B" && g is lb._glyphs[0x4E2D]);
         assert(a.getCharGlyph(0x2605) is (cast(LookupTestFont)a.fallbackFonts.get(1))._glyphs[0x2605]);
         assert(LookupTestFont.alive == 3);
         // no fallback font has it: the font's missing glyph; control characters are not looked up, though C has
@@ -1611,22 +1545,10 @@ unittest {
 
 unittest {
     // Font.hasCodepoint with a presence cache shared by two sizes of a font face (#886)
-    static class PresenceTestFont : Font {
-        int _size;
+    import dlangui.graphics.testfonts : TestFont;
+    static class PresenceTestFont : TestFont {
         int loads; // calls of loadCodepointPresence
-        this(int size) { _size = size; }
-        override @property int size() { return _size; }
-        override @property int height() { return _size + 2; }
-        override @property int weight() { return 400; }
-        override @property int baseline() { return _size; }
-        override @property bool italic() { return false; }
-        override @property string face() { return "test"; }
-        override @property FontFamily family() { return FontFamily.SansSerif; }
-        override @property bool isNull() { return false; }
-        override Glyph * getCharGlyph(dchar ch, bool withImage = true) { return null; }
-        override void checkpoint() {}
-        override void cleanup() {}
-        override void clearGlyphCache() {}
+        this(int size) { super("test", size); }
         override protected CodepointPresence loadCodepointPresence(dchar ch) {
             loads++;
             if (ch == '?')
@@ -1933,22 +1855,11 @@ struct FontList {
 
 unittest {
     // growing the list keeps one reference per font (#900)
-    static class ListTestFont : Font {
+    import dlangui.graphics.testfonts : TestFont;
+    static class ListTestFont : TestFont {
         static int alive;
-        int _size;
-        this(int size) { _size = size; alive++; }
+        this(int size) { super("T", size); alive++; }
         ~this() { alive--; }
-        override @property int size() { return _size; }
-        override @property int height() { return _size; }
-        override @property int weight() { return 400; }
-        override @property int baseline() { return _size; }
-        override @property bool italic() { return false; }
-        override @property string face() { return "T"; }
-        override @property FontFamily family() { return FontFamily.SansSerif; }
-        override @property bool isNull() { return false; }
-        override void checkpoint() {}
-        override void cleanup() {}
-        override void clearGlyphCache() {}
     }
     {
         FontList list;

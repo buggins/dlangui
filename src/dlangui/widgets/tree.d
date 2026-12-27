@@ -2268,68 +2268,11 @@ unittest {
     assert(!tree.needsUpdate && tree.itemWidgets.length == 0);
 }
 
-version (unittest) {
-    // TreeItemWidget measures its text, and unittests have no FontManager.instance: one test font for every request
-    // (in a struct, for the import: an imported!"dlangui.graphics.fonts" base class breaks the console test link;
-    // package: the tree grid tests use it too)
-    package struct TreeTestFonts {
-        import dlangui.graphics.fonts : Font, FontManager, FontRef, FontList, FontFamily, FontFaceProps, Glyph;
-        import dlangui.core.logger : inGCFinalizer;
-        static class TestFont : Font {
-            static int fontSize = 12;
-            override @property int size() { return fontSize; }
-            override @property int height() { return 14; }
-            override @property int weight() { return 400; }
-            override @property int baseline() { return 12; }
-            override @property bool italic() { return false; }
-            override @property string face() { return "Test"; }
-            override @property FontFamily family() { return FontFamily.SansSerif; }
-            override @property bool isNull() { return false; }
-            override Glyph * getCharGlyph(dchar ch, bool withImage = true) { return null; }
-            override void checkpoint() {}
-            override void cleanup() {}
-            override void clearGlyphCache() {}
-        }
-        static class TestFontManager : FontManager {
-            FontList _fonts;
-            ~this() {
-                if (inGCFinalizer()) return;
-                releaseFallbackFonts();
-                _fonts.clear();
-            }
-            override ref FontRef getFont(int size, int weight, bool italic, FontFamily family, string face) {
-                if (_fonts.length)
-                    return _fonts.get(0);
-                return _fonts.add(new TestFont);
-            }
-            override FontFaceProps[] getFaces() { return [FontFaceProps("Test", FontFamily.SansSerif)]; }
-            override void checkpoint() {}
-            override protected void forEachFontList(scope void delegate(ref FontList list) callback) { callback(_fonts); }
-        }
-    }
-
-    // the arrow images are not in the drawable cache of unittests: an expander of a fixed size, so that expander hits
-    // can be tested (package: the tree grid tests use it)
-    package class TreeTestAdapter : TreeItemsAdapter {
-        override protected TreeItemWidget bound(TreeNode node) {
-            TreeItemWidget w = super.bound(node);
-            if (w._expander)
-                w._expander.minWidth(10).minHeight(10);
-            return w;
-        }
-    }
-}
-
 /// TreeItemWidget.onThemeChanged() refreshes the label: the text of a resource id changes with the language without
 /// a notification (#1334; before, any invalidate() recreated the widgets)
 unittest {
-    import dlangui.widgets.styles : useTestTheme;
-    import dlangui.graphics.fonts : FontManager;
-    if (FontManager.instance !is null)
-        return; // the test needs its own font manager
-    FontManager.instance = new TreeTestFonts.TestFontManager;
-    scope(exit) FontManager.instance = null;
-    auto _ = useTestTheme();
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
     auto items = new TreeItems;
     scope(exit) destroy(items);
     TreeItem a = items.newChild("a", "A"d);
@@ -2344,21 +2287,23 @@ unittest {
     auto w1 = new TreeItemWidget(a1);
     scope(exit) destroy(w1);
     static if (BACKEND_GUI)
-        assert(w1._tabWidth == 9); // level 1 below the top: 3/4 of 12
+        assert(w1._tabWidth == 11); // level 1 below the top: 3/4 of 15
     else
         assert(w1._tabWidth == CONSOLE_TREE_LEVEL_INDENT); // whole cells: 3/4 of a one-cell font would be 0 (#1335)
-    TreeTestFonts.TestFont.fontSize = 24;
-    scope(exit) TreeTestFonts.TestFont.fontSize = 12;
+    immutable int savedDpi = overrideScreenDPI;
+    scope(exit) overrideScreenDPI = savedDpi;
+    overrideScreenDPI = 2 * BASE_DPI; // font size 29
+    currentTheme.onThemeChanged(); // its styles keep their fonts
     w1.onThemeChanged();
     static if (BACKEND_GUI)
-        assert(w1._tabWidth == 18);
+        assert(w1._tabWidth == 21);
     else
         assert(w1._tabWidth == CONSOLE_TREE_LEVEL_INDENT); // cells don't change with the font
     // deeper levels: one more step each
     auto w3 = new TreeItemWidget(a1.newChild("a11", "A11"d));
     scope(exit) destroy(w3);
     static if (BACKEND_GUI)
-        assert(w3._tabWidth == 36); // 2 levels below the top: 2 * 3/4 of 24
+        assert(w3._tabWidth == 43); // 2 levels below the top
     else
         assert(w3._tabWidth == 2 * CONSOLE_TREE_LEVEL_INDENT);
     // a row gets its state when created, before it has a window: under a collapsed item it is hidden at once
@@ -2629,17 +2574,12 @@ unittest {
 /// adapter mode (#1350): the rows come from a TreeRowMap updated from the notifications, the adapter draws the rows
 /// on screen, and the tree handles the input of all rows
 unittest {
-    import dlangui.widgets.styles : useTestTheme;
-    import dlangui.graphics.fonts : FontManager;
+    import dlangui.widgets.testenv : useTestEnvironment;
     import dlangui.graphics.drawbuf : ColorDrawBuf;
-    if (FontManager.instance !is null)
-        return; // the test needs its own font manager
-    FontManager.instance = new TreeTestFonts.TestFontManager;
-    scope(exit) FontManager.instance = null;
-    auto _ = useTestTheme();
+    auto _ = useTestEnvironment();
 
     // records the rows drawn and measured
-    static class RecordingAdapter : TreeTestAdapter { // an expander of a fixed size
+    static class RecordingAdapter : TreeItemsAdapter {
         string[] drawn;
         uint[] drawnStates;
         string[] measured;
@@ -2715,7 +2655,8 @@ unittest {
         buf.clipRect = Rect(0, top, 300, bottom);
         tree.rows.onDraw(buf);
     }
-    draw(rp.top + h + 1, rp.top + 3 * h - 1);
+    immutable int inside = h > 2 ? 1 : 0; // a point inside of a row (console: rows of one cell)
+    draw(rp.top + h + inside, rp.top + 3 * h - inside);
     assert(adapter.drawn == ["a1", "a2"]);
     assert(!tree.rows.needDraw); // else the window redraws after every event
     tree.selectItem(a2, false);
@@ -2725,7 +2666,7 @@ unittest {
     adapter.measured = null;
     assert(adapter.drawnStates == [0, 0, State.Selected, 0]); // not focused
     tree.rows.setState(State.Focused);
-    tree.rows.onMouseEvent(new MouseEvent(MouseAction.Move, MouseButton.None, 0, 5, cast(short)(rp.top + h + 2)));
+    tree.rows.onMouseEvent(new MouseEvent(MouseAction.Move, MouseButton.None, 0, 5, cast(short)(rp.top + h + inside)));
     draw(rp.top, rp.top + 4 * h);
     assert(adapter.drawnStates == [0, State.Hovered, State.Selected | State.Focused, 0]);
     tree.rows.onMouseEvent(new MouseEvent(MouseAction.Leave, MouseButton.None, 0, 5, 5));
@@ -2759,7 +2700,7 @@ unittest {
     assert(tree.rowIds == ["a", "a1", "a2", "b", "b1", "c", "c1", "c3"] && adapter.measured == ["a1", "a2"]);
     adapter.measured = null;
     // clear(): the items are destroyed before the rows are rebuilt, and nothing refers to them after it
-    tree.rows.onMouseEvent(new MouseEvent(MouseAction.Move, MouseButton.None, 0, 5, cast(short)(rp.top + h + 2)));
+    tree.rows.onMouseEvent(new MouseEvent(MouseAction.Move, MouseButton.None, 0, 5, cast(short)(rp.top + h + inside)));
     assert(tree.rows._hoverNode is cast(TreeNode)a1);
     a.collapse();
     assert(tree._rowsController._pendingRowUpdates.length == 1);
@@ -2812,16 +2753,17 @@ unittest {
     draw(rp.top + 4 * h + 7, rp.top + 5 * h + 7);
     assert(adapter.drawn == ["c1"]);
     // scrolled to a row below the taller one
+    immutable int viewHeight = max(3 * h, h + 8); // the taller row fits, also in console cells
     tree.makeItemVisible(a); // scrolled to the end by the selections above
-    tree.layout(Rect(0, 0, 300, 3 * h));
-    tree.layout(Rect(0, 0, 300, 3 * h));
+    tree.layout(Rect(0, 0, 300, viewHeight));
+    tree.layout(Rect(0, 0, 300, viewHeight));
     assert(!tree.needLayout && tree.scrollPos.y == 0);
     tree.makeItemVisible(b1); // its bottom
     assert(tree._itemToShow is null && tree.scrollPos.y == 3 * h + 7 - tree.clientRect.height);
-    tree.layout(Rect(0, 0, 300, 3 * h));
+    tree.layout(Rect(0, 0, 300, viewHeight));
     tree.makeItemVisible(tree.items.findItemById("c3"));
     assert(tree._itemToShow is null && tree.scrollPos.y == 6 * h + 7 - tree.clientRect.height);
-    tree.layout(Rect(0, 0, 300, 3 * h));
+    tree.layout(Rect(0, 0, 300, viewHeight));
     tree.makeItemVisible(b1); // partly above: its top
     assert(tree.scrollPos.y == 2 * h);
     tree.layout(Rect(0, 0, 300, 3 * h));
@@ -2918,7 +2860,7 @@ unittest {
             activated = item;
         }
     };
-    short tx = cast(short)(rp.right - 5); // on the text side of the rows
+    short tx = cast(short)(rp.right - 1); // on the text side of the rows
     tree.clearSelection();
     mouse(MouseAction.ButtonDown, MouseButton.Left, tx, rowY(1));
     assert(tree.items.selectedItem is null); // a press doesn't select
@@ -3182,13 +3124,8 @@ unittest {
 
 /// lazy children in widget mode (#1356): the item widgets of the new children appear after the expand
 unittest {
-    import dlangui.widgets.styles : useTestTheme;
-    import dlangui.graphics.fonts : FontManager;
-    if (FontManager.instance !is null)
-        return; // the test needs its own font manager
-    FontManager.instance = new TreeTestFonts.TestFontManager;
-    scope(exit) FontManager.instance = null;
-    auto _ = useTestTheme();
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
     auto tree = new TreeWidget("lazy_tree", ScrollBarMode.Invisible, ScrollBarMode.Invisible);
     scope(exit) destroy(tree);
     tree.childrenNeeded = delegate(TreeItems source, TreeItem item) {
@@ -3317,14 +3254,9 @@ unittest {
 /// (#1348: a new overlay at each bind)
 unittest {
     static if (BACKEND_GUI) {
-        import dlangui.graphics.fonts : FontManager;
         import dlangui.graphics.resources : DrawableCache, _drawableCache;
-        import dlangui.widgets.styles : useTestTheme;
-        if (FontManager.instance !is null)
-            return; // it would leak
-        FontManager.instance = new TreeTestFonts.TestFontManager;
-        scope(exit) FontManager.instance = null;
-        auto _ = useTestTheme();
+        import dlangui.widgets.testenv : useTestEnvironment;
+        auto _ = useTestEnvironment();
         DrawableCache savedCache = _drawableCache;
         _drawableCache = new DrawableCache(); // no resources: the ids below give empty drawables
         scope(exit) {
