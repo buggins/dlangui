@@ -684,8 +684,7 @@ class Console {
 
     version (Windows) {
     } else {
-        private int lastTextColor = -1;
-        private int lastBackgroundColor = -1;
+        private AnsiTextAttributes _terminalAttributes;
     }
     protected void rawSetAttributes(uint attr) {
         version(Windows) {
@@ -699,24 +698,9 @@ class Console {
                 SetConsoleTextAttribute(_hstdout, _attr);
             }
         } else {
-            int textCol = (attr & 0x0F);
-            int bgCol = ((attr >> 8) & 0x0F);
-            textCol = (textCol & 7) + (textCol & 8 ? 90 : 30);
-            bgCol = (bgCol & 7) + (bgCol & 8 ? 100 : 40);
-            if (textCol == lastTextColor && bgCol == lastBackgroundColor)
-                return;
-            import core.stdc.stdio;
-            import core.stdc.string;
-            char[50] buf;
-            if (textCol != lastTextColor && bgCol != lastBackgroundColor)
-                sprintf(buf.ptr, "\x1b[%d;%dm", textCol, bgCol);
-            else if (textCol != lastTextColor && bgCol == lastBackgroundColor)
-                sprintf(buf.ptr, "\x1b[%dm", textCol);
-            else
-                sprintf(buf.ptr, "\x1b[%dm", bgCol);
-            lastBackgroundColor = bgCol;
-            lastTextColor = textCol;
-            rawWrite(cast(string)buf[0 .. strlen(buf.ptr)]);
+            string sequence = _terminalAttributes.change(attr);
+            if (sequence.length)
+                rawWrite(sequence);
         }
     }
 
@@ -1086,6 +1070,49 @@ Duration escTimeoutFromEnvironment(string escDelay) pure @safe {
     assert(escTimeoutFromEnvironment("0") == msecs(0));
     assert(escTimeoutFromEnvironment("abc") == msecs(50));
     assert(escTimeoutFromEnvironment("99999") == msecs(50));
+}
+
+/// the text attributes an ANSI terminal has now, to send only what changes
+private struct AnsiTextAttributes {
+    private int _textColor = -1; // unknown
+    private int _backgroundColor = -1;
+    private bool _underline;
+
+    /// returns the escape sequence that changes the terminal's attributes to `attr` (as in ConsoleChar), null if they
+    /// are the same
+    string change(uint attr) @safe pure {
+        import std.array : join;
+        import std.conv : to;
+        immutable int textColor = attr & 0x0F;
+        immutable int backgroundColor = (attr >> 8) & 0x0F;
+        immutable bool underline = (attr & 0x10000) != 0;
+        string[] codes;
+        if (textColor != _textColor)
+            codes ~= to!string((textColor & 7) + (textColor & 8 ? 90 : 30));
+        if (backgroundColor != _backgroundColor)
+            codes ~= to!string((backgroundColor & 7) + (backgroundColor & 8 ? 100 : 40));
+        if (underline != _underline)
+            codes ~= underline ? "4" : "24";
+        _textColor = textColor;
+        _backgroundColor = backgroundColor;
+        _underline = underline;
+        return codes.length ? "\x1b[" ~ codes.join(";") ~ "m" : null;
+    }
+}
+
+@safe unittest {
+    AnsiTextAttributes a;
+    assert(a.change(0x0007) == "\x1b[37;40m"); // the first time: both colors
+    assert(a.change(0x0007) is null);
+    assert(a.change(0x000C) == "\x1b[94m");
+    assert(a.change(0x090C) == "\x1b[101m");
+    // underlined text with the same colors, and back
+    assert(a.change(0x1090C) == "\x1b[4m");
+    assert(a.change(0x1090C) is null);
+    assert(a.change(0x090C) == "\x1b[24m");
+    // all at once
+    assert(a.change(0x10102) == "\x1b[32;41;4m");
+    assert(a.change(0x0007) == "\x1b[37;40;24m");
 }
 
 /// a key from console (terminal) input: key code (KeyCode), flags (KeyFlag), text for KeyAction.Text (#1041)
