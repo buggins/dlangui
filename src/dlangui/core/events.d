@@ -150,76 +150,30 @@ struct Accelerator {
         buf ~= keyName(keyCode);
         return cast(string)buf;
     }
-    /// parse accelerator from string
+    /// Parses the text form of an accelerator, as written by `toString()`: `Ctrl+Shift+A`; false if it isn't one
     bool parse(string s) {
+        static struct Modifier {
+            string prefix;
+            uint flag;
+        }
+        static immutable Modifier[] modifiers = [
+            Modifier("Ctrl+", KeyFlag.Control), Modifier("LCtrl+", KeyFlag.LControl), Modifier("RCtrl+", KeyFlag.RControl),
+            Modifier("Alt+", KeyFlag.Alt), Modifier("LAlt+", KeyFlag.LAlt), Modifier("RAlt+", KeyFlag.RAlt),
+            Modifier("Shift+", KeyFlag.Shift), Modifier("LShift+", KeyFlag.LShift), Modifier("RShift+", KeyFlag.RShift),
+            Modifier("Menu+", KeyFlag.Menu), Modifier("LMenu+", KeyFlag.LMenu), Modifier("RMenu+", KeyFlag.RMenu),
+        ];
         keyCode = 0;
         keyFlags = 0;
         s = s.strip;
-        for(;;) {
-            bool flagFound = false;
-            if (s.startsWith("Ctrl+")) {
-                keyFlags |= KeyFlag.Control;
-                s = s[5 .. $];
-                flagFound = true;
+        for (bool found = true; found;) {
+            found = false;
+            foreach (ref m; modifiers) {
+                if (s.startsWith(m.prefix)) {
+                    keyFlags |= m.flag;
+                    s = s[m.prefix.length .. $].strip;
+                    found = true;
+                }
             }
-            if (s.startsWith("LCtrl+")) {
-                keyFlags |= KeyFlag.LControl;
-                s = s[5 .. $];
-                flagFound = true;
-            }
-            if (s.startsWith("RCtrl+")) {
-                keyFlags |= KeyFlag.RControl;
-                s = s[5 .. $];
-                flagFound = true;
-            }
-            if (s.startsWith("Alt+")) {
-                keyFlags |= KeyFlag.Alt;
-                s = s[4 .. $];
-                flagFound = true;
-            }
-            if (s.startsWith("LAlt+")) {
-                keyFlags |= KeyFlag.LAlt;
-                s = s[4 .. $];
-                flagFound = true;
-            }
-            if (s.startsWith("RAlt+")) {
-                keyFlags |= KeyFlag.RAlt;
-                s = s[4 .. $];
-                flagFound = true;
-            }
-            if (s.startsWith("Shift+")) {
-                keyFlags |= KeyFlag.Shift;
-                s = s[6 .. $];
-                flagFound = true;
-            }
-            if (s.startsWith("LShift+")) {
-                keyFlags |= KeyFlag.LShift;
-                s = s[6 .. $];
-                flagFound = true;
-            }
-            if (s.startsWith("RShift+")) {
-                keyFlags |= KeyFlag.RShift;
-                s = s[6 .. $];
-                flagFound = true;
-            }
-            if (s.startsWith("Menu+")) {
-                keyFlags |= KeyFlag.Menu;
-                s = s[5 .. $];
-                flagFound = true;
-            }
-            if (s.startsWith("LMenu+")) {
-                keyFlags |= KeyFlag.LMenu;
-                s = s[5 .. $];
-                flagFound = true;
-            }
-            if (s.startsWith("RMenu+")) {
-                keyFlags |= KeyFlag.RMenu;
-                s = s[5 .. $];
-                flagFound = true;
-            }
-            if (!flagFound)
-                break;
-            s = s.strip;
         }
         keyCode = parseKeyName(s);
         return keyCode != 0;
@@ -1587,85 +1541,73 @@ class ScrollEvent {
     }
 }
 
+/// name of a key, for `keyName()` and `parseKeyName()`
+private struct KeyName {
+    uint keyCode;
+    string name;
+}
+
+/// The names of keys; without spaces and all different. Backends send `KEY_DIVIDE` for the `/` of the main keyboard
+/// too, and never `KeyCode.SLASH`, which has no name
+private immutable KeyName[] KEY_NAMES = [
+    KeyName(KeyCode.KEY_A, "A"), KeyName(KeyCode.KEY_B, "B"), KeyName(KeyCode.KEY_C, "C"), KeyName(KeyCode.KEY_D, "D"),
+    KeyName(KeyCode.KEY_E, "E"), KeyName(KeyCode.KEY_F, "F"), KeyName(KeyCode.KEY_G, "G"), KeyName(KeyCode.KEY_H, "H"),
+    KeyName(KeyCode.KEY_I, "I"), KeyName(KeyCode.KEY_J, "J"), KeyName(KeyCode.KEY_K, "K"), KeyName(KeyCode.KEY_L, "L"),
+    KeyName(KeyCode.KEY_M, "M"), KeyName(KeyCode.KEY_N, "N"), KeyName(KeyCode.KEY_O, "O"), KeyName(KeyCode.KEY_P, "P"),
+    KeyName(KeyCode.KEY_Q, "Q"), KeyName(KeyCode.KEY_R, "R"), KeyName(KeyCode.KEY_S, "S"), KeyName(KeyCode.KEY_T, "T"),
+    KeyName(KeyCode.KEY_U, "U"), KeyName(KeyCode.KEY_V, "V"), KeyName(KeyCode.KEY_W, "W"), KeyName(KeyCode.KEY_X, "X"),
+    KeyName(KeyCode.KEY_Y, "Y"), KeyName(KeyCode.KEY_Z, "Z"), KeyName(KeyCode.KEY_0, "0"), KeyName(KeyCode.KEY_1, "1"),
+    KeyName(KeyCode.KEY_2, "2"), KeyName(KeyCode.KEY_3, "3"), KeyName(KeyCode.KEY_4, "4"), KeyName(KeyCode.KEY_5, "5"),
+    KeyName(KeyCode.KEY_6, "6"), KeyName(KeyCode.KEY_7, "7"), KeyName(KeyCode.KEY_8, "8"), KeyName(KeyCode.KEY_9, "9"),
+    KeyName(KeyCode.F1, "F1"), KeyName(KeyCode.F2, "F2"), KeyName(KeyCode.F3, "F3"), KeyName(KeyCode.F4, "F4"),
+    KeyName(KeyCode.F5, "F5"), KeyName(KeyCode.F6, "F6"), KeyName(KeyCode.F7, "F7"), KeyName(KeyCode.F8, "F8"),
+    KeyName(KeyCode.F9, "F9"), KeyName(KeyCode.F10, "F10"), KeyName(KeyCode.F11, "F11"), KeyName(KeyCode.F12, "F12"),
+    KeyName(KeyCode.F13, "F13"), KeyName(KeyCode.F14, "F14"), KeyName(KeyCode.F15, "F15"), KeyName(KeyCode.F16, "F16"),
+    KeyName(KeyCode.F17, "F17"), KeyName(KeyCode.F18, "F18"), KeyName(KeyCode.F19, "F19"), KeyName(KeyCode.F20, "F20"),
+    KeyName(KeyCode.F21, "F21"), KeyName(KeyCode.F22, "F22"), KeyName(KeyCode.F23, "F23"), KeyName(KeyCode.F24, "F24"),
+    KeyName(KeyCode.TAB, "Tab"), KeyName(KeyCode.RETURN, "Enter"), KeyName(KeyCode.SPACE, "Space"), KeyName(KeyCode.BACK, "Backspace"),
+    KeyName(KeyCode.ESCAPE, "Esc"), KeyName(KeyCode.INS, "Ins"), KeyName(KeyCode.DEL, "Del"), KeyName(KeyCode.HOME, "Home"), KeyName(KeyCode.END, "End"),
+    KeyName(KeyCode.PAGEUP, "PageUp"), KeyName(KeyCode.PAGEDOWN, "PageDown"),
+    KeyName(KeyCode.LEFT, "Left"), KeyName(KeyCode.RIGHT, "Right"), KeyName(KeyCode.UP, "Up"), KeyName(KeyCode.DOWN, "Down"),
+    KeyName(KeyCode.PAUSE, "Pause"), KeyName(KeyCode.CAPS, "CapsLock"), KeyName(KeyCode.NUMLOCK, "NumLock"), KeyName(KeyCode.SCROLL, "ScrollLock"),
+    KeyName(KeyCode.KEY_DIVIDE, "/"), KeyName(KeyCode.KEY_MULTIPLY, "*"), KeyName(KeyCode.KEY_ADD, "+"), KeyName(KeyCode.KEY_SUBTRACT, "-"),
+    KeyName(KeyCode.KEY_COMMA, ","), KeyName(KeyCode.KEY_PERIOD, "."), KeyName(KeyCode.SEMICOLON, ";"), KeyName(KeyCode.QUOTE, "'"),
+    KeyName(KeyCode.KEY_BRACKETOPEN, "["), KeyName(KeyCode.KEY_BRACKETCLOSE, "]"), KeyName(KeyCode.BACKSLASH, "\\"),
+    KeyName(KeyCode.TILDE, "`"), KeyName(KeyCode.EQUAL, "="), KeyName(KeyCode.DECIMAL, "Num."),
+    KeyName(KeyCode.NUM_0, "Num0"), KeyName(KeyCode.NUM_1, "Num1"), KeyName(KeyCode.NUM_2, "Num2"), KeyName(KeyCode.NUM_3, "Num3"), KeyName(KeyCode.NUM_4, "Num4"),
+    KeyName(KeyCode.NUM_5, "Num5"), KeyName(KeyCode.NUM_6, "Num6"), KeyName(KeyCode.NUM_7, "Num7"), KeyName(KeyCode.NUM_8, "Num8"), KeyName(KeyCode.NUM_9, "Num9"),
+];
+
+/// other names `parseKeyName()` knows; `"+"` and `"-"` in quotes were written before
+private immutable KeyName[] KEY_NAME_ALIASES = [
+    KeyName(KeyCode.ESCAPE, "Escape"), KeyName(KeyCode.TILDE, "~"), KeyName(KeyCode.KEY_DIVIDE, "Slash"),
+    KeyName(KeyCode.KEY_ADD, "\"+\""), KeyName(KeyCode.KEY_SUBTRACT, "\"-\""),
+];
+
 /**
-Converts key name to KeyCode enum value
-For unknown key code, returns 0
+    Converts a key name, as returned by `keyName()`, to its KeyCode enum value; case doesn't matter
+
+    A number, `0x000000bc`, is the code of a key without a name. Returns 0 for an unknown name.
 */
 uint parseKeyName(string name) {
-    switch (name) {
-        case "A": case "a": return KeyCode.KEY_A;
-        case "B": case "b": return KeyCode.KEY_B;
-        case "C": case "c": return KeyCode.KEY_C;
-        case "D": case "d": return KeyCode.KEY_D;
-        case "E": case "e": return KeyCode.KEY_E;
-        case "F": case "f": return KeyCode.KEY_F;
-        case "G": case "g": return KeyCode.KEY_G;
-        case "H": case "h": return KeyCode.KEY_H;
-        case "I": case "i": return KeyCode.KEY_I;
-        case "J": case "j": return KeyCode.KEY_J;
-        case "K": case "k": return KeyCode.KEY_K;
-        case "L": case "l": return KeyCode.KEY_L;
-        case "M": case "m": return KeyCode.KEY_M;
-        case "N": case "n": return KeyCode.KEY_N;
-        case "O": case "o": return KeyCode.KEY_O;
-        case "P": case "p": return KeyCode.KEY_P;
-        case "Q": case "q": return KeyCode.KEY_Q;
-        case "R": case "r": return KeyCode.KEY_R;
-        case "S": case "s": return KeyCode.KEY_S;
-        case "T": case "t": return KeyCode.KEY_T;
-        case "U": case "u": return KeyCode.KEY_U;
-        case "V": case "v": return KeyCode.KEY_V;
-        case "W": case "w": return KeyCode.KEY_W;
-        case "X": case "x": return KeyCode.KEY_X;
-        case "Y": case "y": return KeyCode.KEY_Y;
-        case "Z": case "z": return KeyCode.KEY_Z;
-        case "F1": return KeyCode.F1;
-        case "F2": return KeyCode.F2;
-        case "F3": return KeyCode.F3;
-        case "F4": return KeyCode.F4;
-        case "F5": return KeyCode.F5;
-        case "F6": return KeyCode.F6;
-        case "F7": return KeyCode.F7;
-        case "F8": return KeyCode.F8;
-        case "F9": return KeyCode.F9;
-        case "F10": return KeyCode.F10;
-        case "F11": return KeyCode.F11;
-        case "F12": return KeyCode.F12;
-        case "F13": return KeyCode.F13;
-        case "F14": return KeyCode.F14;
-        case "F15": return KeyCode.F15;
-        case "F16": return KeyCode.F16;
-        case "F17": return KeyCode.F17;
-        case "F18": return KeyCode.F18;
-        case "F19": return KeyCode.F19;
-        case "F20": return KeyCode.F20;
-        case "F21": return KeyCode.F21;
-        case "F22": return KeyCode.F22;
-        case "F23": return KeyCode.F23;
-        case "F24": return KeyCode.F24;
-        case "/": return KeyCode.KEY_DIVIDE;
-        case "*": return KeyCode.KEY_MULTIPLY;
-        case "Tab": return KeyCode.TAB;
-        case "PageUp": return KeyCode.PAGEUP;
-        case "PageDown": return KeyCode.PAGEDOWN;
-        case "Home": return KeyCode.HOME;
-        case "End": return KeyCode.END;
-        case "Left": return KeyCode.LEFT;
-        case "Right": return KeyCode.RIGHT;
-        case "Up": return KeyCode.UP;
-        case "Down": return KeyCode.DOWN;
-        case "Ins": return KeyCode.INS;
-        case "Del": return KeyCode.DEL;
-        case "[": return KeyCode.KEY_BRACKETOPEN;
-        case "]": return KeyCode.KEY_BRACKETCLOSE;
-        case ",": return KeyCode.KEY_COMMA;
-        case ".": return KeyCode.KEY_PERIOD;
-        case "Backspace": return KeyCode.BACK;
-        case "Enter": return KeyCode.RETURN;
-        case "Space": return KeyCode.SPACE;
-        default:
-            return 0;
+    import std.uni : sicmp;
+    foreach (names; [KEY_NAMES, KEY_NAME_ALIASES]) {
+        foreach (ref k; names) {
+            if (sicmp(k.name, name) == 0)
+                return k.keyCode;
+        }
     }
+    if (name.length > 2 && name.length <= 10 && name.startsWith("0x")) {
+        uint code;
+        foreach (ch; name[2 .. $]) {
+            import std.ascii : isHexDigit;
+            if (!isHexDigit(ch))
+                return 0;
+            code = code * 16 + (ch <= '9' ? ch - '0' : (ch | 0x20) - 'a' + 10);
+        }
+        return code;
+    }
+    return 0;
 }
 
 /**
@@ -1674,170 +1616,59 @@ uint parseKeyName(string name) {
     For unknown key code, prints its hex value.
 */
 string keyName(uint keyCode) {
-    switch (keyCode) {
-        case KeyCode.KEY_A:
-            return "A";
-        case KeyCode.KEY_B:
-            return "B";
-        case KeyCode.KEY_C:
-            return "C";
-        case KeyCode.KEY_D:
-            return "D";
-        case KeyCode.KEY_E:
-            return "E";
-        case KeyCode.KEY_F:
-            return "F";
-        case KeyCode.KEY_G:
-            return "G";
-        case KeyCode.KEY_H:
-            return "H";
-        case KeyCode.KEY_I:
-            return "I";
-        case KeyCode.KEY_J:
-            return "J";
-        case KeyCode.KEY_K:
-            return "K";
-        case KeyCode.KEY_L:
-            return "L";
-        case KeyCode.KEY_M:
-            return "M";
-        case KeyCode.KEY_N:
-            return "N";
-        case KeyCode.KEY_O:
-            return "O";
-        case KeyCode.KEY_P:
-            return "P";
-        case KeyCode.KEY_Q:
-            return "Q";
-        case KeyCode.KEY_R:
-            return "R";
-        case KeyCode.KEY_S:
-            return "S";
-        case KeyCode.KEY_T:
-            return "T";
-        case KeyCode.KEY_U:
-            return "U";
-        case KeyCode.KEY_V:
-            return "V";
-        case KeyCode.KEY_W:
-            return "W";
-        case KeyCode.KEY_X:
-            return "X";
-        case KeyCode.KEY_Y:
-            return "Y";
-        case KeyCode.KEY_Z:
-            return "Z";
-        case KeyCode.KEY_0:
-            return "0";
-        case KeyCode.KEY_1:
-            return "1";
-        case KeyCode.KEY_2:
-            return "2";
-        case KeyCode.KEY_3:
-            return "3";
-        case KeyCode.KEY_4:
-            return "4";
-        case KeyCode.KEY_5:
-            return "5";
-        case KeyCode.KEY_6:
-            return "6";
-        case KeyCode.KEY_7:
-            return "7";
-        case KeyCode.KEY_8:
-            return "8";
-        case KeyCode.KEY_9:
-            return "9";
-        case KeyCode.KEY_DIVIDE:
-            return "/";
-        case KeyCode.KEY_MULTIPLY:
-            return "*";
-        case KeyCode.TAB:
-            return "Tab";
-        case KeyCode.F1:
-            return "F1";
-        case KeyCode.F2:
-            return "F2";
-        case KeyCode.F3:
-            return "F3";
-        case KeyCode.F4:
-            return "F4";
-        case KeyCode.F5:
-            return "F5";
-        case KeyCode.F6:
-            return "F6";
-        case KeyCode.F7:
-            return "F7";
-        case KeyCode.F8:
-            return "F8";
-        case KeyCode.F9:
-            return "F9";
-        case KeyCode.F10:
-            return "F10";
-        case KeyCode.F11:
-            return "F11";
-        case KeyCode.F12:
-            return "F12";
-        case KeyCode.F13:
-            return "F13";
-        case KeyCode.F14:
-            return "F14";
-        case KeyCode.F15:
-            return "F15";
-        case KeyCode.F16:
-            return "F16";
-        case KeyCode.F17:
-            return "F17";
-        case KeyCode.F18:
-            return "F18";
-        case KeyCode.F19:
-            return "F19";
-        case KeyCode.F20:
-            return "F20";
-        case KeyCode.F21:
-            return "F21";
-        case KeyCode.F22:
-            return "F22";
-        case KeyCode.F23:
-            return "F23";
-        case KeyCode.F24:
-            return "F24";
-        case KeyCode.PAGEUP:
-            return "PageUp";
-        case KeyCode.PAGEDOWN:
-            return "PageDown";
-        case KeyCode.HOME:
-            return "Home";
-        case KeyCode.END:
-            return "End";
-        case KeyCode.LEFT:
-            return "Left";
-        case KeyCode.RIGHT:
-            return "Right";
-        case KeyCode.UP:
-            return "Up";
-        case KeyCode.DOWN:
-            return "Down";
-        case KeyCode.INS:
-            return "Ins";
-        case KeyCode.DEL:
-            return "Del";
-        case KeyCode.KEY_BRACKETOPEN:
-            return "[";
-        case KeyCode.KEY_BRACKETCLOSE:
-            return "]";
-        case KeyCode.BACK:
-            return "Backspace";
-        case KeyCode.SPACE:
-            return "Space";
-        case KeyCode.RETURN:
-            return "Enter";
-        case KeyCode.KEY_ADD:
-            return ` "+"`;
-        case KeyCode.KEY_SUBTRACT:
-            return ` "-"`;
-        default:
-            return format("0x%08x", keyCode);
+    foreach (ref k; KEY_NAMES) {
+        if (k.keyCode == keyCode)
+            return k.name;
     }
+    return format("0x%08x", keyCode);
+}
+
+/// Each key and each modifier is read from its text as it was written (#1488)
+unittest {
+    void check(uint keyCode, uint keyFlags) {
+        immutable a = Accelerator(keyCode, keyFlags);
+        Accelerator b;
+        assert(b.parse(a.toString) && b == a, a.toString);
+    }
+    foreach (member; __traits(allMembers, KeyCode)) {
+        immutable uint keyCode = __traits(getMember, KeyCode, member);
+        if (keyCode == KeyCode.NONE)
+            continue;
+        foreach (flags; [0, KeyFlag.Control, KeyFlag.Control | KeyFlag.Alt | KeyFlag.Shift | KeyFlag.Menu])
+            check(keyCode, flags);
+    }
+    foreach (flags; [KeyFlag.LControl, KeyFlag.RControl, KeyFlag.LControl | KeyFlag.RControl, KeyFlag.LAlt, KeyFlag.RAlt,
+            KeyFlag.LAlt | KeyFlag.RAlt, KeyFlag.LShift, KeyFlag.RShift, KeyFlag.LShift | KeyFlag.RShift, KeyFlag.LMenu,
+            KeyFlag.RMenu, KeyFlag.LMenu | KeyFlag.RMenu, KeyFlag.LControl | KeyFlag.RShift])
+        check(KeyCode.KEY_1, flags);
+    check(0x10021, KeyFlag.Control); // a key without a KeyCode, as the backends send it
+    // names are different, and have no spaces
+    foreach (i, ref k; KEY_NAMES) {
+        assert(k.name.length && k.name.indexOf(' ') < 0);
+        foreach (ref other; KEY_NAMES[i + 1 .. $])
+            assert(k.name != other.name && k.keyCode != other.keyCode, k.name);
+    }
+    assert(Accelerator(KeyCode.KEY_COMMA, KeyFlag.Control).toString == "Ctrl+,");
+    assert(Accelerator(KeyCode.ADD, KeyFlag.Control).toString == "Ctrl++");
+}
+
+/// Texts of shortcuts written before #1488, and other forms
+unittest {
+    static uint[2] parsed(string s) {
+        Accelerator a;
+        uint[2] res;
+        if (a.parse(s))
+            res = [a.keyCode, a.keyFlags];
+        return res;
+    }
+    assert(parsed(`Ctrl+ "+"`) == [KeyCode.ADD, KeyFlag.Control]);
+    assert(parsed(`Ctrl+ "-"`) == [KeyCode.SUB, KeyFlag.Control]);
+    assert(parsed("Ctrl+0x000000bc") == [KeyCode.KEY_COMMA, KeyFlag.Control]);
+    assert(parsed(" Shift+ a") == [KeyCode.KEY_A, KeyFlag.Shift]);
+    assert(parsed("Ctrl+Slash") == [KeyCode.KEY_DIVIDE, KeyFlag.Control]);
+    assert(parsed("escape") == [KeyCode.ESCAPE, 0]);
+    foreach (wrong; ["", "Ctrl+", "Ctrl", "Ctrl+NoSuchKey", "0x", "0xZZ", "0x1234567890", "+Ctrl"])
+        assert(parsed(wrong) == [0, 0], wrong);
 }
 
 /// base class for custom events
