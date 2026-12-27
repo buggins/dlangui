@@ -262,9 +262,15 @@ class AppFrame : VerticalLayout, MenuItemClickHandler, MenuItemActionHandler {
 
 }
 
-/// Reads the shortcuts of an action from the settings: a text, or an array of texts; an empty array or text: none.
-/// False if nothing in it can be parsed: the action keeps the shortcuts it has
+/// In the shortcut settings (`shortcuts.json`): the action has no shortcut, not even its own one from the code.
+/// Example: `"EditorActions.SelectAll": "none"`
+enum string NO_SHORTCUT = "none";
+
+/// Reads the shortcuts of an action from the settings: a text, or an array of texts; `NO_SHORTCUT`, an empty array or an
+/// empty text: none. False if nothing in it can be parsed: the action keeps the shortcuts it has
 private bool readShortcutSetting(string name, Setting value, out Accelerator[] accelerators) {
+    import std.string : strip;
+    import std.uni : sicmp;
     string[] texts;
     if (value.isArray) {
         foreach (i; 0 .. value.length)
@@ -275,24 +281,29 @@ private bool readShortcutSetting(string name, Setting value, out Accelerator[] a
     } else if (value.str.length) {
         texts = [value.str];
     }
+    bool none = !texts.length;
     foreach (text; texts) {
         Accelerator a;
         if (a.parse(text))
             accelerators ~= a;
+        else if (sicmp(text.strip, NO_SHORTCUT) == 0)
+            none = true;
         else
             Log.e("applyShortcutsSettings: cannot parse accelerator: ", text, " of ", name);
     }
-    return accelerators.length || !texts.length;
+    return accelerators.length || none;
 }
 
-/// Writes the shortcuts of an action to the settings; without shortcuts: an empty array if its own ones were removed,
-/// else nothing
+/// Writes the shortcuts of an action to the settings; without shortcuts: `NO_SHORTCUT` if its own ones were removed, else
+/// nothing
 private void writeShortcutSetting(Setting settings, const Action a) {
     string name = actionIdToName(a.id);
     const(Accelerator)[] acc = a.accelerators;
     if (!name || (!acc.length && !hasActionAccelerators(a.id)))
         return;
-    if (acc.length == 1) {
+    if (!acc.length) {
+        settings[name] = NO_SHORTCUT;
+    } else if (acc.length == 1) {
         settings[name] = acc[0].toString;
     } else {
         string[] texts;
@@ -323,7 +334,7 @@ unittest {
     settings.parseJSON(json);
     assert(settings["FrameTestActions.One"].str == "F2");
     assert(settings["FrameTestActions.Several"].strArray == ["F3", "Shift+F4"]);
-    assert(settings["FrameTestActions.Removed"].isArray && settings["FrameTestActions.Removed"].length == 0);
+    assert(settings["FrameTestActions.Removed"].str == "none");
     assert(settings["FrameTestActions.NoShortcut"] is null);
     foreach (a; actions) {
         Setting value = settings[actionIdToName(a.id)];
@@ -340,6 +351,12 @@ unittest {
     assert(!readShortcutSetting("wrong", settings["wrong"], acc));
     assert(readShortcutSetting("half", settings["half"], acc) && acc == [Accelerator(KeyCode.F2, 0)]);
     assert(readShortcutSetting("empty", settings["empty"], acc) && !acc.length);
+    // "none", an empty array; a shortcut next to "none" counts
+    settings = new Setting();
+    settings.parseJSON(`{"a": "none", "b": " None", "c": ["none"], "d": [], "e": ["none", "F2"]}`);
+    foreach (name; ["a", "b", "c", "d"])
+        assert(readShortcutSetting(name, settings[name], acc) && !acc.length, name);
+    assert(readShortcutSetting("e", settings["e"], acc) && acc == [Accelerator(KeyCode.F2, 0)]);
     // nor is a value of another type
     settings = new Setting();
     settings.parseJSON(`{"null": null, "object": {}, "number": 5, "nulls": [null]}`);
