@@ -1276,6 +1276,12 @@ public:
         return _acceleratorMap.findBySteps(pressed);
     }
 
+    /// Override it to return true for keys the widget handles itself while it has the focus, e.g. Ctrl+K in a terminal:
+    /// such a key doesn't start a shortcut with two steps, and `onKeyEvent()` gets it (#1497)
+    bool handlesShortcutKey(uint keyCode, uint flags) {
+        return false;
+    }
+
     /// Runs an action found by its shortcut, if it is enabled; returns true if it was handled
     bool runKeyAction(Action action) {
         return isKeyActionEnabled(action) && dispatchAction(action);
