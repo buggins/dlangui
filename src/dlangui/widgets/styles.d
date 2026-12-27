@@ -1630,6 +1630,8 @@ Theme createDefaultTheme() {
         //button.createState(State.Pressed, State.Pressed).backgroundImageId("btn_default_small_pressed");
         //button.createState(State.Focused, State.Focused).backgroundImageId("btn_default_small_selected");
         //button.createState(State.Hovered, State.Hovered).backgroundImageId("btn_default_small_normal_hover");
+        res.setCustomDrawable("arrow_right_down_black", "{'▼ ' #008000}"); // expanders of trees
+        res.setCustomDrawable("arrow_right_hollow", "{'► ' #008000}");
         res.setCustomDrawable(ATTR_SCROLLBAR_BUTTON_UP, "{'▲' #FFFF00}");
         res.setCustomDrawable(ATTR_SCROLLBAR_BUTTON_DOWN, "{'▼' #FFFF00}");
         res.setCustomDrawable(ATTR_SCROLLBAR_BUTTON_LEFT, "{'◄' #FFFF00}");

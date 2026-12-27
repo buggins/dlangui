@@ -806,7 +806,6 @@ version (unittest) {
         @property Rect client() { return _clientRect; }
         // the height of the column header row, as measured from the titles
         int headerHeight() { return measureRowHeight(0) + (WIDGET_STYLE_CONSOLE ? 0 : scaledPixels(2)); }
-        // no measure(): scrollbars load their images there, and unittests have no image cache
         void relayout(int height = 300) { layout(Rect(0, 0, 400, height)); }
         string[] ids() {
             string[] res;
@@ -835,15 +834,10 @@ version (unittest) {
 // the rows follow the tree (expand, collapse, lazy children, removed items), the cells come from the items or an
 // adapter, the selection follows in both directions, keys and expander clicks toggle rows (#307)
 unittest {
-    import dlangui.widgets.styles : useTestTheme;
-    import dlangui.widgets.tree : TreeTestFonts, TreeTestAdapter;
-    if (FontManager.instance !is null)
-        return; // the test needs its own font manager
-    FontManager.instance = new TreeTestFonts.TestFontManager;
-    scope(exit) FontManager.instance = null;
-    auto _ = useTestTheme();
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
 
-    static class RecordingAdapter : TreeTestAdapter {
+    static class RecordingAdapter : TreeItemsAdapter {
         string[] drawn;
         override Widget rowWidget(TreeNode node, int depth, uint state) {
             drawn ~= (cast(TreeItem)node).id;
@@ -883,8 +877,9 @@ unittest {
     foreach (i; 0 .. grid.rows)
         assert(grid.rowHeight(grid.headerRows + i) == grid.rowMap.height(i));
     assert(grid.headerCols == 0 && grid.rowHeight(0) == grid.headerHeight); // a column header row, no row header column
-    assert(grid.headerHeight != grid.defRowHeight); // (else the check above can't fail)
-    assert(grid.colWidth(1) == max(grid.rowMap.maxRowWidth, grid.measureCell(1, -1).x));
+    static if (BACKEND_GUI)
+        assert(grid.headerHeight != grid.defRowHeight); // (else the check above can't fail; console: both one cell)
+    assert(grid.colWidth(1) == max(grid.rowMap.maxRowWidth + (WIDGET_STYLE_CONSOLE ? 1 : 0), grid.measureCell(1, -1).x));
     // cells: the item cells, the label in the tree column; cells not set are empty
     assert(grid.cellText(0, 1) == "k_a1"d && grid.cellText(1, 1) == "A1"d && grid.cellText(2, 2) == "3"d);
     assert(grid.cellText(2, 3) == ""d && grid.cellText(0, 10) == ""d);
@@ -1013,7 +1008,7 @@ unittest {
     a.expand();
     grid.selectItem(last);
     assert(grid.rows == 1); // not laid out yet: the scroll waits for the rows
-    grid.relayout();
+    grid.relayout(WIDGET_STYLE_CONSOLE ? 20 : 300); // not room for all rows, also in console cells
     int lastRow = grid.rowOf(last);
     assert(lastRow == 52 && grid.row == lastRow && grid.rowVisible(grid.headerRows + lastRow));
     assert(!grid.rowVisible(grid.headerRows)); // scrolled
@@ -1047,14 +1042,9 @@ unittest {
 
 // cells drawn by widgets; clicks and Space on them go to the adapter; rows as high as the widget cells need (#1365)
 unittest {
-    import dlangui.widgets.styles : useTestTheme;
-    import dlangui.widgets.tree : TreeTestFonts, TreeTestAdapter;
+    import dlangui.widgets.testenv : useTestEnvironment;
     import dlangui.widgets.controls : TextWidget;
-    if (FontManager.instance !is null)
-        return; // the test needs its own font manager
-    FontManager.instance = new TreeTestFonts.TestFontManager;
-    scope(exit) FontManager.instance = null;
-    auto _ = useTestTheme();
+    auto _ = useTestEnvironment();
 
     // a "checkbox" column 0: a text widget showing [x] or [ ], toggled by clicks
     static class CheckCells : TreeGridCellWidgetAdapter {
@@ -1094,7 +1084,7 @@ unittest {
     }
     auto grid = new TestGrid;
     scope(exit) destroy(grid);
-    grid.treeAdapter = new TreeTestAdapter;
+    grid.treeAdapter = new TreeItemsAdapter;
     grid.cols = 3;
     grid.treeColumn = 1;
     auto a = new TreeGridItem("a", "A"d, [""d, ""d, "1"d]);
@@ -1166,8 +1156,8 @@ unittest {
     assert(grid.measureCell(0, 0) == Point(77, 5) && grid.measureCell(0, 3) != Point(77, 5));
     grid.customCellAdapter = null;
     // a click on a partly visible row: the clicked cell, scrolled fully into view after the adapter's or the grid's
-    // handling (a cell the adapter doesn't handle)
-    {
+    // handling (a cell the adapter doesn't handle); in the console a row is one cell high
+    static if (BACKEND_GUI) {{
         Rect rcA2 = grid.cellRect(2, grid.headerRows + 2);
         int bottomPadding = 300 - grid.client.bottom;
         scope(exit)
@@ -1186,7 +1176,7 @@ unittest {
         assert(cells.clicks[$ - 1] == "a2" && grid.items.selectedItem.id == "a2" && a2FullyVisible());
         cells.checked["a2"] = !cells.checked["a2"]; // as it was
         cells.clicks.length--;
-    }
+    }}
 
     // drawing: the current cell's widget is drawn Selected, the others without state
     auto buf = new ColorDrawBuf(400, 300);
@@ -1231,17 +1221,12 @@ unittest {
 // when rows are removed above it; editing is cancelled when the node is no longer a row
 unittest {
     import dlangui.widgets.editors : EditLine;
-    import dlangui.widgets.styles : useTestTheme;
-    import dlangui.widgets.tree : TreeTestFonts, TreeTestAdapter;
-    if (FontManager.instance !is null)
-        return; // the test needs its own font manager
-    FontManager.instance = new TreeTestFonts.TestFontManager;
-    scope(exit) FontManager.instance = null;
-    auto _ = useTestTheme();
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
 
     auto grid = new TestGrid;
     scope(exit) destroy(grid);
-    grid.treeAdapter = new TreeTestAdapter;
+    grid.treeAdapter = new TreeItemsAdapter;
     grid.cols = 2;
     grid.treeColumn = 0;
     auto a = new TreeGridItem("a", "A"d, [""d, "1"d]);

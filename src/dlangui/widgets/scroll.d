@@ -686,19 +686,21 @@ class ScrollWidget :  ScrollWidgetBase {
 // scroll widgets lay out again the scrollbars they update in layout(): no layout of the window is left to the next
 // paint after a resize (#980)
 unittest {
-    import dlangui.widgets.styles : useTestTheme;
-    auto _ = useTestTheme();
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
 
     auto scroll = new ScrollWidget("scroll");
     scope(exit) destroy(scroll);
     scroll.contentWidget = new Widget("content").minWidth(1000).minHeight(1000);
-    // no measure(): scrollbars load their images there, and unittests have no image cache
     foreach (rc; [Rect(0, 0, 200, 150), Rect(0, 0, 300, 250), Rect(10, 20, 260, 170)]) {
+        scroll.measure(rc.width, rc.height);
         scroll.layout(rc);
         assert(!scroll.needLayout);
         assert(!scroll.vscrollbar.needLayout && !scroll.hscrollbar.needLayout);
-        assert(scroll.vscrollbar.pageSize == rc.height && scroll.hscrollbar.pageSize == rc.width);
+        assert(scroll.vscrollbar.pageSize == rc.height - scroll.hscrollbar.measuredHeight);
+        assert(scroll.hscrollbar.pageSize == rc.width - scroll.vscrollbar.measuredWidth);
         // laid out again in their own places: the vertical one on the right edge, the horizontal one at the bottom
+        assert(scroll.vscrollbar.measuredWidth > 0 && scroll.hscrollbar.measuredHeight > 0);
         assert(scroll.vscrollbar.pos.top == rc.top && scroll.vscrollbar.pos.right == rc.right);
         assert(scroll.hscrollbar.pos.left == rc.left && scroll.hscrollbar.pos.bottom == rc.bottom);
     }
@@ -709,43 +711,13 @@ unittest {
     assert(scroll.vscrollbar.needLayout);
 }
 
-version (unittest) {
-    // ScrollBar.measure() loads images, and unittests have no image cache: scrollbars of a fixed size instead
-    private class FixedSizeScrollBar : ScrollBar {
-        this(string id, Orientation orientation) {
-            super(id, orientation);
-        }
-        override void measure(int parentWidth, int parentHeight) {
-            if (orientation == Orientation.Vertical)
-                measuredContent(parentWidth, parentHeight, 16, 100);
-            else
-                measuredContent(parentWidth, parentHeight, 100, 16);
-        }
-    }
-    // replaces the scrollbars a scroll widget created by FixedSizeScrollBars
-    private void useFixedSizeScrollBars(ScrollWidgetBase scroll) {
-        foreach (vertical; [false, true]) {
-            ScrollBar* sb = vertical ? &scroll._vscrollbar : &scroll._hscrollbar;
-            if (!*sb)
-                continue;
-            scroll.removeChild(*sb);
-            destroy(*sb);
-            *sb = new FixedSizeScrollBar(vertical ? "vscrollbar" : "hscrollbar",
-                                         vertical ? Orientation.Vertical : Orientation.Horizontal);
-            (*sb).scrollEvent = scroll;
-            scroll.addChild(*sb);
-        }
-    }
-}
-
 // auto scrollbars: the space for the vertical scrollbar is its width, and a missing scrollbar takes none (#985)
 unittest {
-    import dlangui.widgets.styles : useTestTheme;
-    auto _ = useTestTheme();
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
 
     ScrollWidget create(ScrollBarMode hmode, ScrollBarMode vmode, int contentWidth, int contentHeight) {
         auto scroll = new ScrollWidget("scroll", hmode, vmode);
-        useFixedSizeScrollBars(scroll);
         scroll.contentWidget = new Widget("content").minWidth(contentWidth).minHeight(contentHeight);
         scroll.measure(200, 150);
         scroll.layout(Rect(0, 0, 200, 150));
@@ -753,7 +725,7 @@ unittest {
     }
 
     // width of the vertical scrollbar, with the padding of its style
-    auto vsb = new FixedSizeScrollBar("vscrollbar", Orientation.Vertical);
+    auto vsb = new ScrollBar("vscrollbar", Orientation.Vertical);
     vsb.measure(200, 150);
     immutable int vsbWidth = vsb.measuredWidth;
     destroy(vsb);
@@ -789,12 +761,11 @@ unittest {
 // mouse wheel: a positive delta scrolls up or left, a negative one down or right, a zero delta (Win32: not a whole
 // step yet) nothing (#1313)
 unittest {
-    import dlangui.widgets.styles : useTestTheme;
-    auto _ = useTestTheme();
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
 
     auto scroll = new ScrollWidget("scroll");
     scope(exit) destroy(scroll);
-    useFixedSizeScrollBars(scroll);
     scroll.contentWidget = new Widget("content").minWidth(1000).minHeight(1000);
     scroll.measure(200, 150);
     scroll.layout(Rect(0, 0, 200, 150));
@@ -828,8 +799,8 @@ unittest {
 // the Auto scrollbar decision compares autoScrollbarContentSize(), which subclasses override (EditBox: room after
 // the longest line), with the client area, in each combination of Auto and Visible modes (#991)
 unittest {
-    import dlangui.widgets.styles : useTestTheme;
-    auto _ = useTestTheme();
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
 
     // content size given by the test, not the content widget's size
     static class ContentSizeScrollWidget : ScrollWidget {
@@ -846,7 +817,6 @@ unittest {
     bool[2] scrollbarsFor(ScrollBarMode hmode, ScrollBarMode vmode, Point content) {
         auto scroll = new ContentSizeScrollWidget(hmode, vmode);
         scope(exit) destroy(scroll);
-        useFixedSizeScrollBars(scroll);
         scroll.content = content;
         scroll.measure(200, 150);
         scroll.layout(Rect(0, 0, 200, 150));
@@ -854,7 +824,6 @@ unittest {
     }
     // scrollbar sizes, with the padding of their style
     auto sbs = new ContentSizeScrollWidget(ScrollBarMode.Auto, ScrollBarMode.Auto);
-    useFixedSizeScrollBars(sbs);
     sbs.measure(200, 150);
     immutable Point sb = sbs.scrollbarSizes();
     destroy(sbs);
@@ -878,8 +847,8 @@ unittest {
 // the scrollbar recheck after layout() agrees with layout(), and a layout it starts doesn't run subclass layouts
 // again (#996)
 unittest {
-    import dlangui.widgets.styles : useTestTheme;
-    auto _ = useTestTheme();
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
 
     // counts layouts; like EditBox with a panel, lays out the scroll area below a 20 px panel
     static class CountingScrollWidget : ScrollWidget {
@@ -889,7 +858,6 @@ unittest {
         this() {
             super("scroll", ScrollBarMode.Auto, ScrollBarMode.Auto);
             contentWidget = new Widget("content").minWidth(10).minHeight(10);
-            useFixedSizeScrollBars(this);
         }
         override void layout(Rect rc) {
             layouts++;
@@ -945,7 +913,7 @@ unittest {
     }
     // an External scrollbar, shown by its owner, doesn't make the recheck lay out again
     {
-        auto hsb = new FixedSizeScrollBar("external", Orientation.Horizontal);
+        auto hsb = new ScrollBar("external", Orientation.Horizontal);
         scope(exit) destroy(hsb);
         auto scroll = new CountingScrollWidget;
         scope(exit) destroy(scroll);

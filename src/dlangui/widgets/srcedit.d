@@ -76,3 +76,19 @@ class SourceEdit : EditBox {
     }
 
 }
+
+// a source editor is measured, laid out and drawn (#1007)
+unittest {
+    import dlangui.graphics.drawbuf : ColorDrawBuf;
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
+    auto editor = new SourceEdit("source");
+    scope(exit) destroy(editor);
+    editor.text = "int a;\nint b;"d;
+    editor.measure(300, 200);
+    editor.layout(Rect(0, 0, 300, 200));
+    assert(editor.width == 300 && editor.height == 200 && !editor.needLayout);
+    auto buf = new ColorDrawBuf(300, 200);
+    scope(exit) destroy(buf);
+    editor.onDraw(buf);
+}

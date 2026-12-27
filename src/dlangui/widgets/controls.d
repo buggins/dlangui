@@ -941,41 +941,22 @@ class CanvasWidget : Widget {
 
 // a text with maxWidth wraps within it, margins and padding included, as message boxes use it (#1461)
 unittest {
-    import dlangui.graphics.fonts : FontFamily, FontManager;
-    import dlangui.widgets.tree : TreeTestFonts;
-    // 10 pixels per character
-    static class WideFont : TreeTestFonts.TestFont {
-        override int measureText(const dchar[] text, ref int[] widths, int maxWidth = MAX_WIDTH_UNSPECIFIED,
-                int tabSize = 4, int tabOffset = 0, uint textFlags = 0) {
-            widths.length = text.length;
-            foreach (i, ref w; widths)
-                w = 10 * (cast(int)i + 1);
-            return cast(int)text.length;
-        }
-    }
-    static class WideFontManager : TreeTestFonts.TestFontManager {
-        override ref FontRef getFont(int size, int weight, bool italic, FontFamily family, string face) {
-            return _fonts.length ? _fonts.get(0) : _fonts.add(new WideFont);
-        }
-    }
-    if (FontManager.instance !is null)
-        return; // the test needs its own font manager
-    FontManager.instance = new WideFontManager;
-    scope(exit) FontManager.instance = null;
-    auto _ = useTestTheme();
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
     static Point measured(dstring text, int maxWidth) {
         auto msg = new MultilineTextWidget("msg", text);
         scope(exit) destroy(msg);
+        msg.fontFamily(FontFamily.MonoSpace).fontFace("Test Mono").fontSize(20); // 10 pixels per character, 23 high
         msg.maxLines(0).margins(Rect(7, 7, 7, 7)).padding(Rect(3, 3, 3, 3)).maxWidth(maxWidth);
         msg.measure(SIZE_UNSPECIFIED, SIZE_UNSPECIFIED);
         return Point(msg.measuredWidth, msg.measuredHeight);
     }
     enum text = "twenty characters ab"d; // 200 pixels, 220 with margins and padding
-    assert(measured(text, 220) == Point(220, 14 + 20)); // it fits
-    assert(measured(text, 219) == Point(170 + 20, 2 * 14 + 20)); // "twenty characters", "ab"
-    assert(measured("twenty\ncharacters"d, 220) == Point(100 + 20, 2 * 14 + 20));
+    assert(measured(text, 220) == Point(220, 23 + 20)); // it fits
+    assert(measured(text, 219) == Point(170 + 20, 2 * 23 + 20)); // "twenty characters", "ab"
+    assert(measured("twenty\ncharacters"d, 220) == Point(100 + 20, 2 * 23 + 20));
     // two lines of 300 pixels in 309, but three if drawn in 300: the short word stands alone there
     dstring longWord = "shortword xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"d;
     assert(longWord.length == 60);
-    assert(measured(longWord, 309 + 20) == Point(309 + 20, 2 * 14 + 20));
+    assert(measured(longWord, 309 + 20) == Point(309 + 20, 2 * 23 + 20));
 }

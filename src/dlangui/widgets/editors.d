@@ -6487,14 +6487,8 @@ unittest {
 // listeners hear of it, the caller gets no exception (#1376)
 unittest {
     import dlangui.dml.dmlhighlight : DMLSyntaxSupport;
-    import dlangui.graphics.fonts : FontManager;
-    import dlangui.widgets.styles : useTestTheme;
-    import dlangui.widgets.tree : TreeTestFonts;
-    if (FontManager.instance !is null)
-        return; // the editor needs a font manager: the test's own (it would leak a set one)
-    FontManager.instance = new TreeTestFonts.TestFontManager;
-    scope(exit) FontManager.instance = null;
-    auto _ = useTestTheme();
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
 
     static class ThrowingSyntax : DMLSyntaxSupport {
         int calls;
@@ -6517,6 +6511,31 @@ unittest {
     assert(syntax.calls == 1 && notified == 1 && editor.content.length == 2);
 }
 
+// the left pane follows the screen DPI (#840, #1007)
+static if (BACKEND_GUI) unittest {
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
+    immutable int savedDpi = overrideScreenDPI;
+    scope(exit) overrideScreenDPI = savedDpi;
+    overrideScreenDPI = BASE_DPI;
+    auto editor = new EditBox("editor", "one\ntwo"d);
+    scope(exit) destroy(editor);
+    editor.showLineNumbers = true;
+    editor.showModificationMarks = true;
+    editor.fontSize = makePointSize(9);
+    editor.measure(300, 200);
+    editor.layout(Rect(0, 0, 300, 200));
+    immutable int marks = editor._modificationMarksWidth;
+    assert(marks > 0 && editor._lineNumbersWidth == 6); // a digit of a 12 px font
+    assert(editor._leftPaneWidth == 6 + marks + 3);
+    overrideScreenDPI = 2 * BASE_DPI;
+    currentTheme.onThemeChanged();
+    editor.onThemeChanged();
+    editor.measure(600, 400);
+    editor.layout(Rect(0, 0, 600, 400));
+    assert(editor._lineNumbersWidth == 12 && editor._leftPaneWidth == 2 * (6 + marks + 3));
+}
+
 static if (BACKEND_GUI) {
     unittest {
         // the breakpoint mark: the theme's image (the standard stop sign SVG) at the size of the icon square, else
@@ -6524,26 +6543,14 @@ static if (BACKEND_GUI) {
         import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
         import std.path : buildPath, dirSeparator;
         import std.process : thisProcessID;
-        import dlangui.graphics.fonts : FontManager;
-        import dlangui.graphics.resources : DrawableCache, _drawableCache;
-        import dlangui.widgets.styles : useTestTheme;
-        import dlangui.widgets.tree : TreeTestFonts;
-        if (FontManager.instance !is null)
-            return; // a test font manager would leak the set one
-        FontManager.instance = new TreeTestFonts.TestFontManager;
-        scope(exit) FontManager.instance = null;
-        auto _ = useTestTheme();
+        import dlangui.graphics.resources : drawableCache;
+        import dlangui.widgets.testenv : useTestEnvironment;
+        auto _ = useTestEnvironment();
         string dir = buildPath(tempDir, "dlangui-breakpoint-test-" ~ to!string(thisProcessID));
         mkdirRecurse(dir);
         scope(exit) rmdirRecurse(dir);
-        write(buildPath(dir, "editor-breakpoint.16x16.svg"), import("res/editor-breakpoint.16x16.svg"));
-        DrawableCache savedCache = _drawableCache;
-        _drawableCache = new DrawableCache();
-        scope(exit) {
-            destroy(_drawableCache);
-            _drawableCache = savedCache;
-        }
-        _drawableCache.setResourcePaths(dir ~ dirSeparator);
+        write(buildPath(dir, "test-breakpoint.16x16.svg"), import("res/editor-breakpoint.16x16.svg"));
+        drawableCache.setResourcePaths(dir ~ dirSeparator);
 
         static class TestEdit : EditBox {
             this() { super("bp"); }
@@ -6574,7 +6581,7 @@ static if (BACKEND_GUI) {
         static bool whitish(uint c) {
             return ((c >> 16) & 0xFF) > 0xF0 && ((c >> 8) & 0xFF) > 0xF0 && (c & 0xFF) > 0xF0;
         }
-        ed.mapBreakpointIcon("editor-breakpoint");
+        ed.mapBreakpointIcon("test-breakpoint");
         // 16 x 20: a 16 px square from y = 2, the octagon 2 px inside it; red inside, the light rim at the top, the
         // background around
         auto px = draw(16, 20);
@@ -6598,7 +6605,7 @@ static if (BACKEND_GUI) {
             assert(reddish(buf.scanLine(10)[8] & 0xFFFFFF));
         }
         // a theme change renders the image again (here: the file changed meanwhile)
-        write(buildPath(dir, "editor-breakpoint.16x16.svg"), `<svg width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><rect width="16" height="16" fill="#0000FF"/></svg>`);
+        write(buildPath(dir, "test-breakpoint.16x16.svg"), `<svg width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><rect width="16" height="16" fill="#0000FF"/></svg>`);
         assert(reddish(draw(16, 20)(8, 10))); // kept
         ed.onThemeChanged();
         assert(draw(16, 20)(8, 10) == 0x0000FF);

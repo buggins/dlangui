@@ -89,8 +89,8 @@ DlangUI is a cross-platform GUI library for the D programming language.
     `version (unittest)` block: non-test code that uses such an import passes `dub test` and breaks the release build.
     Not as a base class: `class TestFont : imported!"dlangui.graphics.fonts".Font` in a module-level
     `version (unittest)` block broke the `dub test -c console` link (undefined `jni` ModuleInfo, from the android
-    modules) while `dub test` passed (#1350); put such helpers into a struct that imports in its body (tree.d
-    `TreeTestFonts`; the struct can stay in a `version (unittest)` block: only where the import goes matters).
+    modules) while `dub test` passed (#1350); put such helpers into a struct that imports in its body, or into a module
+    of their own under `version (unittest):` (`graphics/testfonts.d`, `widgets/testenv.d`).
   - A comment directly above every `@trusted` says why it is safe (see the `@safe` notes under CI).
 - `AGENTS.md` is tracked (since 2026-11-28; untracked before). `AGENTS.local.md`, `PLAN.md`, `BACKLOG.md` and
   `WORDWRAP.md` are local files (`.git/info/exclude`): never commit them.
@@ -132,21 +132,17 @@ There are no GUI or integration tests. Testing tips:
 - Check that a new unittest really runs to its end: some tests return early (e.g. the font lookup test needs
   `FontManager.instance` to be null). Temporarily put `assert(0, "REACHED")` at the end and look for it in the output.
 - For a regression test, check that it fails with the old code (temporarily revert the fix).
-- Unittests that create widgets need a theme: `import dlangui.widgets.styles : useTestTheme; auto _ = useTestTheme();`
-  (#987, PR #994; sets the default theme only if none is set, removes it at scope end). `ScrollBar.measure()` loads
-  images and crashes without the image cache: lay out without measuring, or use a test subclass with a fixed `measure()`
-  (scroll.d #985 test).
-- Editors (EditBox, EditLine) need a `FontManager.instance` in unittests (setting the text measures it; without one:
-  segfault in `Style.font`): use the test font manager of tree.d (`TreeTestFonts.TestFontManager`, see below;
-  grid.d #1372 and editors.d #1376 tests), or put the logic into static functions and test those (#1145:
-  `forEachLineMatch`, `currentMatchIndex`, `nextMatchIndex`). Tests that need drawables swap in a temporary
-  `_drawableCache`/`_imageCache` (resources.d tests, #1160); ImageCache doesn't exist in console builds.
-  `SourceEdit` crashes already in its constructor (checked for #1291); test `EditableContent` directly.
-  Widgets that only measure and draw text work with a test font manager: tree.d tests set `FontManager.instance` to
-  `TreeTestFonts.TestFontManager` (fixed metrics, no glyphs) and lay out and draw `TreeItemWidget` and the
-  adapter-mode tree into a `ColorDrawBuf` (#1347, #1350). They return first if a font manager is already set
-  (`if (FontManager.instance !is null) return;`: it would leak; check that the test runs to its end, see above) and
-  reset it to null at scope end.
+- Unittests that create widgets (#1007): `import dlangui.widgets.testenv : useTestEnvironment; auto _ = useTestEnvironment();`
+  sets what isn't set yet and removes it at scope end: the default theme, a test font manager, the standard resources,
+  the image cache (not in console builds) and the drawable cache. Widgets, also editors and scrollbars, can then be
+  measured, laid out and drawn into a `ColorDrawBuf`. `useTestTheme()` (#987) sets only the theme and a drawable cache.
+  - Fonts (`graphics/testfonts.d`): `TestFont` has metrics that depend only on the size: a line 7/6 of it high, a character
+    half of it wide (15 px, the theme's size: 17 and 7). Fonts with other glyphs: derive from `TestFont`, and override
+    `TestFontManager.createFont()`; pass the manager to `useTestEnvironment()`.
+  - `dub test -c console` runs the same tests in character cells: rows are one cell high, so offsets of a few pixels are in
+    another row.
+  - Other images: `drawableCache.setResourcePaths()` with ids that aren't those of standard resources (these are found
+    first; editors.d #1406 test). DPI: set `overrideScreenDPI`, then `currentTheme.onThemeChanged()` (styles keep fonts).
 - `EditableContent` file tests (#1276-#1294): `version(unittest)` hooks `EditableContent.testHookAfterRead`
   (called after each read in `load()`; change the file there, or throw `ErrnoException`/`Exception` to reach the
   error paths) and `dlangui.core.files.safeWriteTestHook` (throw to simulate a failed save). Set a throwing hook
