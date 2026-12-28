@@ -16,7 +16,7 @@ DlangUI is a cross-platform GUI library for the D programming language.
 - The DUB package `dlangui` was owned by **Grim Maple** (`GrimMaple`); since 2026-11-24 the owner has access again and the GitHub webhook is configured: pushed tags reach code.dlang.org automatically (then listed up to 0.21.1; check with `curl -s https://code.dlang.org/api/packages/dlangui/latest`).
 - GitHub collaborators: `and3md`, `GrimMaple`, `shiche`.
 - License: Boost 1.0 (`LICENSE.txt`). Default theme icons have their own license (`LICENSE_default_theme_icons.txt`).
-- Current version: **v0.31.2** (tagged 2026-12-27 on 869b254b, annotated tag, release issue #1476, PR #1477; v0.31.1 on 61fe3bc0 (release issue #1464, PR #1465); v0.31.0 on 075de06d (release issue #1457, PR #1458); v0.30.1 on 921d7c88 (release issue #1438, PR #1439); v0.30.0 on 0a050c9f (release issue #1431, PR #1432); v0.29.2 on 18aee9a6 (#1411, PR #1412); v0.29.1 on 892365b6 (#1404, PR #1405); v0.29.0 on 7ebdbd49 (annotated tag, release issue #1382, PR #1383); v0.28.0 on a3a9d635 (annotated tag, release issue #1367, PR #1368); v0.27.0 on 7bc4a389 (annotated tag, release issue #1358, PR #1359); v0.26.0 on ad6bb572 (annotated tag, release issue #1328, PR #1329); v0.25.1 on 998b24cf (annotated tag, release issue #1297, PR #1298); v0.25.0 on c6423887; v0.24.0 on 994713a3; v0.23.0 on 09111f47; v0.22.0 on d0195a31; v0.21.1 on ec6ccc27; v0.21.0 on d88b9d71; v0.20.0 on 9a5ce859; v0.19.0 on 3164e4f2; v0.18.0 on 3e535fd3; v0.17.1 on 82524e8f; v0.17.0 on bb9bd515; v0.16.1 on 26460bf2; v0.16.0 on 320c3092; v0.15.0 on 67b9ea5d; v0.14.0 on 41b0cc68; v0.13.1 on 3eb2a958; v0.13.0 on 72f9e955; v0.12.1 on 4b3f9330; v0.12.0 on 6055445c, v0.11.3 on 6c4d801c, v0.11.2 on c8e72402, v0.11.1 on 78ebe5cb, v0.11.0 on d80a2043). code.dlang.org needs ~3-40 min to list a new tag (v0.23.0: ~6 min; v0.25.0, v0.25.1, v0.26.0: ~4 min; v0.27.0, v0.28.0: ~3 min; v0.29.0: ~4 min; v0.30.1: ~5.5 min; v0.31.1: ~4 min). GitHub release notes start with a `## DlangUI vX.Y.Z` heading (the release issue holds the same notes). `views/DLANGUI_VERSION` must be updated by hand before tagging.
+- Current version: **v0.32.0** (tagged 2026-12-28 on ca148a44, annotated tag, release issue #1495, PR #1496; v0.31.2 on 869b254b (release issue #1476, PR #1477); v0.31.1 on 61fe3bc0 (release issue #1464, PR #1465); v0.31.0 on 075de06d (release issue #1457, PR #1458); v0.30.1 on 921d7c88 (release issue #1438, PR #1439); v0.30.0 on 0a050c9f (release issue #1431, PR #1432); v0.29.2 on 18aee9a6 (#1411, PR #1412); v0.29.1 on 892365b6 (#1404, PR #1405); v0.29.0 on 7ebdbd49 (annotated tag, release issue #1382, PR #1383); v0.28.0 on a3a9d635 (annotated tag, release issue #1367, PR #1368); v0.27.0 on 7bc4a389 (annotated tag, release issue #1358, PR #1359); v0.26.0 on ad6bb572 (annotated tag, release issue #1328, PR #1329); v0.25.1 on 998b24cf (annotated tag, release issue #1297, PR #1298); v0.25.0 on c6423887; v0.24.0 on 994713a3; v0.23.0 on 09111f47; v0.22.0 on d0195a31; v0.21.1 on ec6ccc27; v0.21.0 on d88b9d71; v0.20.0 on 9a5ce859; v0.19.0 on 3164e4f2; v0.18.0 on 3e535fd3; v0.17.1 on 82524e8f; v0.17.0 on bb9bd515; v0.16.1 on 26460bf2; v0.16.0 on 320c3092; v0.15.0 on 67b9ea5d; v0.14.0 on 41b0cc68; v0.13.1 on 3eb2a958; v0.13.0 on 72f9e955; v0.12.1 on 4b3f9330; v0.12.0 on 6055445c, v0.11.3 on 6c4d801c, v0.11.2 on c8e72402, v0.11.1 on 78ebe5cb, v0.11.0 on d80a2043). code.dlang.org needs ~3-40 min to list a new tag (v0.23.0: ~6 min; v0.25.0, v0.25.1, v0.26.0: ~4 min; v0.27.0, v0.28.0: ~3 min; v0.29.0: ~4 min; v0.30.1: ~5.5 min; v0.31.1: ~4 min). GitHub release notes start with a `## DlangUI vX.Y.Z` heading (the release issue holds the same notes). `views/DLANGUI_VERSION` must be updated by hand before tagging.
 - Design is mostly inspired by the Android UI API: two-phase layout (measure, then layout), styles and themes,
   nine-patch images, XML state drawables, `layoutWidth`/`layoutHeight` set to `FILL_PARENT`/`WRAP_CONTENT`, and `layoutWeight`.
 - The library started as a D port, with heavy refactoring, of the C++ OpenGL UI framework from the Cool Reader project.
@@ -167,9 +167,11 @@ There are no GUI or integration tests. Testing tips:
   - X11 checks without touching the user's display (packages xvfb, x11-xserver-utils, x11-apps):
     a private server `Xvfb :99 -screen 0 1280x800x24 -nolisten tcp -noreset`, apps run with `DISPLAY=:99`. Without a
     window manager the X11 backend dies with BadAtom (#1181): create the `_NET_WM_*` atoms on :99 first (a small ctypes
-    script calling `XInternAtom`). Screenshots: `xwd -root` -> PNG (a small converter, no PIL needed; step through a
-    row by the header's `bits_per_pixel`, not a fixed 4: it is 32 on an `x24` screen, but 24 (packed 3 bytes, with
-    `bytes_per_line` unchanged) while a window with another visual is shown, such as an SDL GL window; reading 4
+    script calling `XInternAtom`). Screenshots: one `XGetImage()` on the root window
+    (a small ctypes script). Not `xwd -root`: it puts the picture together from parts when windows use other visuals,
+    and showed a second OpenGL window of the X11 backend black though it was drawn correctly (#1500). In a converter
+    (to PNG, no PIL needed) step through a row by the image's `bits_per_pixel`, not a fixed 4: it is 32 on an `x24`
+    screen, but `xwd` gives 24 (packed 3 bytes, with `bytes_per_line` unchanged) while a window with another visual is shown, such as an SDL GL window; reading 4
     gives an image squeezed to 0.75 of its width with wrong colors, and clicks placed from it miss); close the
     app normally with a `WM_DELETE_WINDOW` ClientMessage to the windows on :99 (a small ctypes script). `Xft.dpi` on
     :99 only: `echo "Xft.dpi: 144" | DISPLAY=:99 xrdb -merge`. gdb can't attach (ptrace_scope); start under gdb.
@@ -442,6 +444,19 @@ The declarations live in `platforms/common/platform.d`. The implementations live
   - `Action` (in `core/events.d`) has an id, label, icon and accelerators.
   - `handleAction` and `dispatchAction` route actions. `updateActionState` drives the enabled and checked state of menus and toolbars.
   - Standard actions live in `core/stdaction.d` and `dialogs/dialog.d` (`ACTION_OK`, …).
+- Shortcuts (v0.32.0):
+  - An action can have several accelerators. Applications let users change them at run time with
+    `setActionAccelerators()` / `resetActionAccelerators()`; `Action.defaultAccelerators` are those of the code. In
+    the shortcut settings (`appframe.d`) `NO_SHORTCUT` ("none") means that the action has none (PR #1487).
+  - Two steps, like Ctrl+K Ctrl+C (#1486): any key can be the first one, there are never more than two. The window
+    waits for the second key (`Window.waitsForShortcutStep`, signal `shortcutStep`); a one-step
+    shortcut with a key that starts one of two steps isn't used (logged once as a warning). A focused widget keeps a first key with
+    `Widget.handlesShortcutKey()`, e.g. Ctrl+K in a terminal (#1497).
+  - Key codes and names are the same in all backends (#1488, #1489): Ctrl+Shift+/ is that, not Ctrl+?.
+  - Keys are looked up in the main menu and in the `acceleratorMap` of the focused widget and its parents: an action
+    that is in no menu has to be added to an `acceleratorMap`.
+  - On macOS the `Action` constructor adds a variant with Cmd before a default Ctrl shortcut; `addAccelerator()` doesn't.
+  - On Windows AltGr is Ctrl+Alt: a shortcut with Ctrl+Alt can take away a character of some keyboard layouts.
 - Signals (`core/signals.d`): `Signal!Interface` and `Listener!Interface` fields such as `click`, `checkChange`, `focusChange`,
   `keyEvent`, `mouseEvent`, `onAction`.
   - Assign a delegate: `btn.click = delegate(Widget w) { …; return true; };`
@@ -683,7 +698,7 @@ Backend feature gaps found by inspecting the code:
 
 `../dlangide` is the biggest real-world DlangUI app. Its own notes are in `../dlangide/AGENTS.md`.
 
-It depends on a dlangui version range from code.dlang.org (`~>0.31.1` since DlangIDE #793, PR #794; `~>0.31.0` since #767, PR #768; `~>0.30.1` since #719, PR #720; `~>0.30.0` since
+It depends on a dlangui version range from code.dlang.org (`~>0.32.0` since DlangIDE PR #825; `~>0.31.1` since #793, PR #794; `~>0.31.0` since #767, PR #768; `~>0.30.1` since #719, PR #720; `~>0.30.0` since
 #712, PR #713; `~>0.29.0` since #651; `~>0.28.0` since #637, PR #643; `~>0.27.0` since
 #633, PR #636; `~>0.26.0` since #629; `~>0.25.1` since #623; git commit pins until v0.21.1, code.dlang.org listed only
 0.13.1 until 2026-11-24). After a release, raise the range in DlangIDE's four places (see its AGENTS.md) once
