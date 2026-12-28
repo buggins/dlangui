@@ -2361,41 +2361,11 @@ version (Windows) {
             return result;
         }
 
-    /// split command line arg list; prepend with executable file name
-    string[] splitCmdLine(string line) {
-        string[] res;
-        res ~= exeFilename();
-        int start = 0;
-        bool insideQuotes = false;
-        for (int i = 0; i <= line.length; i++) {
-            char ch = i < line.length ? line[i] : 0;
-            if (ch == '\"') {
-                if (insideQuotes) {
-                    if (i > start)
-                        res ~= line[start .. i];
-                    start = i + 1;
-                    insideQuotes = false;
-                } else {
-                    insideQuotes = true;
-                    start = i + 1;
-                }
-            } else if (!insideQuotes && (ch == ' ' || ch == '\t' || ch == 0)) {
-                if (i > start) {
-                    res ~= line[start .. i];
-                }
-                start = i + 1;
-            }
-        }
-        return res;
-    }
-
     int myWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int iCmdShow)
     {
         //Log.d("myWinMain()");
         //Log.i("Current executable: ", exePath());
-        string cmdline = fromStringz(lpCmdLine).dup;
-        //Log.i("Command line: ", cmdline);
-        string[] args = splitCmdLine(cmdline);
+        string[] args = commandLineArguments();
         //Log.i("Command line params: ", args);
 
         return sdlmain(args);
