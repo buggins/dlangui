@@ -1282,6 +1282,14 @@ public:
         return false;
     }
 
+    /// Override it to return true while the widget has the focus and records the keys of a shortcut, e.g. on a settings
+    /// page: the backend then sends the key events that a shortcut gets, also for keys that type text. The X11 backend
+    /// has only the text for those else, and the SDL backend for digits of the number pad (#1499).
+    /// `handlesShortcutKey()` has to return true, too, else shortcuts with two steps start
+    @property bool recordsShortcut() {
+        return false;
+    }
+
     /// Runs an action found by its shortcut, if it is enabled; returns true if it was handled
     bool runKeyAction(Action action) {
         return isKeyActionEnabled(action) && dispatchAction(action);

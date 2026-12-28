@@ -1466,6 +1466,8 @@ class X11Window : DWindow {
     override protected void handleWindowActivityChange(bool isWindowActive) {
         _isActive = isWindowActive;
         super.handleWindowActivityChange(isWindowActive);
+        if (!isWindowActive)
+            _downKeysyms = null; // their releases go to another window
     }
 
     override @property bool isActive() {
@@ -2630,6 +2632,11 @@ class X11Platform : Platform {
                     // Shift+?; in other layouts than Latin ones by its key in the first group, as Xlib does (#1486)
                     immutable bool latin = ks <= 0xFF || (ks >= 0xFE00 && ks <= 0xFFFF); // or a function or number pad key
                     KeySym stepKeysym = latin ? shortcutKeysym(&event.xkey, ks, ControlMask) : XLookupKeysym(&event.xkey, 0);
+                    // a held key stays the same one while it repeats, e.g. Shift+7 of the German layout, `/`, when Shift is
+                    // released first: else the release of `/` never comes (#1499)
+                    KeySym keysym = shortcutKeysym(&event.xkey, ks);
+                    if (auto down = event.xkey.keycode in w._downKeysyms)
+                        stepKeysym = keysym = *down;
                     if (isText && event.xkey.keycode != 0 && w.isShortcutStepKey(w.convertKeyCode(cast(uint)stepKeysym))) {
                         w._downKeysyms[event.xkey.keycode] = cast(uint)stepKeysym;
                         w.processKeyEvent(KeyAction.KeyDown, cast(uint)stepKeysym, event.xkey.state);
@@ -2641,9 +2648,8 @@ class X11Platform : Platform {
                     } else if (isText) {
                         w.processTextInput(dtext, event.xkey.state);
                     } else {
-                        immutable keysym = cast(uint)shortcutKeysym(&event.xkey, ks);
-                        w._downKeysyms[event.xkey.keycode] = keysym;
-                        w.processKeyEvent(KeyAction.KeyDown, keysym,
+                        w._downKeysyms[event.xkey.keycode] = cast(uint)keysym;
+                        w.processKeyEvent(KeyAction.KeyDown, cast(uint)keysym,
                             //event.xkey.keycode,
                             event.xkey.state);
                     }
