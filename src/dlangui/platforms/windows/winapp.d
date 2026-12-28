@@ -279,6 +279,7 @@ static if (ENABLE_OPENGL) {
                 uninit();
                 Log.e("Failed to init OpenGL shaders");
                 _error = true;
+                setOpenglEnabled(false); // for applications that ask, and for later windows
                 return false;
             }
             return true;

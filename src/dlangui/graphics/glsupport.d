@@ -822,6 +822,12 @@ bool initGLSupport(bool legacy = false) {
         {
             Log.e("bindbc-opengl cannot load OpenGL library!");
         }
+        // shaders need OpenGL 2.0. Windows without a graphics driver (virtual machines, CI) has only OpenGL 1.1: calling
+        // the missing functions crashed
+        if (glCreateShader is null) {
+            Log.w("OpenGL ", cast(int)res, " has no shaders: using software rendering");
+            return false;
+        }
         if(res < GLVersion.gl30)
             legacy = true;
         gl3CheckMissingSymFunc(errors);
