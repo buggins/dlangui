@@ -2155,34 +2155,6 @@ int DLANGUIWinMainProfile(string[] args)
     return result;
 }
 
-/// split command line arg list; prepend with executable file name
-string[] splitCmdLine(string line) {
-    string[] res;
-    res ~= exeFilename();
-    int start = 0;
-    bool insideQuotes = false;
-    for (int i = 0; i <= line.length; i++) {
-        char ch = i < line.length ? line[i] : 0;
-        if (ch == '\"') {
-            if (insideQuotes) {
-                if (i > start)
-                    res ~= line[start .. i];
-                start = i + 1;
-                insideQuotes = false;
-            } else {
-                insideQuotes = true;
-                start = i + 1;
-            }
-        } else if (!insideQuotes && (ch == ' ' || ch == '\t' || ch == 0)) {
-            if (i > start) {
-                res ~= line[start .. i];
-            }
-            start = i + 1;
-        }
-    }
-    return res;
-}
-
 private __gshared Win32Platform w32platform;
 
 static if (ENABLE_OPENGL) {
@@ -2223,9 +2195,7 @@ int myWinMain(void* hInstance, void* hPrevInstance, char* lpCmdLine, int iCmdSho
 
     Log.d("myWinMain()");
     Log.i("Current executable: ", exePath());
-    string cmdline = fromStringz(lpCmdLine).dup;
-    Log.i("Command line: ", cmdline);
-    string[] args = splitCmdLine(cmdline);
+    string[] args = commandLineArguments();
     Log.i("Command line params: ", args);
 
     _cmdShow = iCmdShow;

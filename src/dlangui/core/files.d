@@ -1032,6 +1032,41 @@ alias currentDir = std.file.getcwd;
     return thisExePath();
 }
 
+version (Windows) {
+    /// The program's arguments, with exeFilename() first, as Windows splits them (#1511). `WinMain` gets only a text without
+    /// the characters that the ANSI code page doesn't have
+    string[] commandLineArguments() {
+        import core.sys.windows.winbase : GetCommandLineW;
+        string[] args = splitCommandLine(GetCommandLineW());
+        return exeFilename() ~ (args.length ? args[1 .. $] : null);
+    }
+
+    /// `line`: zero terminated, with the program's name; null if it can't be split
+    private string[] splitCommandLine(const(wchar)* line) {
+        import core.sys.windows.shellapi : CommandLineToArgvW;
+        import core.sys.windows.winbase : LocalFree;
+        import std.string : fromStringz;
+        import std.utf : toUTF8;
+        int count;
+        wchar** args = CommandLineToArgvW(line, &count);
+        if (!args)
+            return null;
+        scope(exit) LocalFree(args);
+        string[] res;
+        foreach (arg; args[0 .. count])
+            res ~= arg.fromStringz.toUTF8;
+        return res;
+    }
+
+    unittest {
+        assert(splitCommandLine(`"C:\Program Files\a.exe" --log="C:\My Logs\a.log" b`w.ptr)
+            == [`C:\Program Files\a.exe`, `--log=C:\My Logs\a.log`, "b"]);
+        assert(splitCommandLine(`a.exe "" "x \"y\"" "\u043f\u0440"`w.ptr) == ["a.exe", "", `x "y"`, `\u043f\u0440`]);
+        assert(splitCommandLine("a.exe \u043f\u0440\u4e2d.txt"w.ptr) == ["a.exe", "\u043f\u0440\u4e2d.txt"]);
+        assert(commandLineArguments()[0] == exeFilename());
+    }
+}
+
 /**
     Returns application data directory
 
