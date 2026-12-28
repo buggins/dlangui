@@ -286,6 +286,11 @@ private bool isCtrlShortcut(uint state) @safe pure nothrow @nogc {
     return (state & ControlMask) && !(state & Mod5Mask);
 }
 
+/// true if Alt is held, but neither Ctrl nor AltGr: the key may be a shortcut, though Xlib gives its text (#1501)
+private bool isAltShortcut(uint state) @safe pure nothrow @nogc {
+    return (state & Mod1Mask) && !(state & (ControlMask | Mod5Mask));
+}
+
 /// the key of a shortcut with Ctrl+Shift is the unshifted one, as in the SDL backend: Ctrl+Shift+/, not Ctrl+Shift+?
 /// (#1459); letters and digits stay (digits are shifted in some layouts), punctuation with a key code of its own (Ctrl+/
 /// is Ctrl+Shift+7 in the German layout), and other keys than Latin-1 characters
@@ -319,6 +324,9 @@ private KeySym shortcutKeysym(XKeyEvent * event, KeySym ks, uint forcedState = 0
     import x11.keysymdef;
     assert(isCtrlShortcut(ControlMask) && isCtrlShortcut(ControlMask | ShiftMask | Mod2Mask)); // Mod2: NumLock
     assert(!isCtrlShortcut(0) && !isCtrlShortcut(ShiftMask) && !isCtrlShortcut(ControlMask | Mod5Mask));
+    assert(isAltShortcut(Mod1Mask) && isAltShortcut(Mod1Mask | ShiftMask | Mod2Mask)); // (#1501)
+    assert(!isAltShortcut(0) && !isAltShortcut(ShiftMask) && !isAltShortcut(Mod1Mask | Mod5Mask)
+        && !isAltShortcut(Mod1Mask | ControlMask));
     enum ctrlShift = ControlMask | ShiftMask;
     assert(shortcutKeysym(XK_question, XK_slash, ctrlShift) == XK_slash);
     assert(shortcutKeysym(XK_exclam, XK_1, ctrlShift) == XK_1);
@@ -2062,7 +2070,8 @@ class X11Window : DWindow {
     }
 
 
-    bool processKeyEvent(KeyAction action, uint keyCode, uint flagsX11) {
+    /// `text`: the character of an Alt+key in the keyboard layout, for the letters of menu items
+    bool processKeyEvent(KeyAction action, uint keyCode, uint flagsX11, dstring text = null) {
         //debug(DebugSDL)
         Log.d("processKeyEvent ", action, " X11 key=0x", format("%08x", keyCode), " X11 flags=0x", format("%08x", flagsX11));
         keyCode = convertKeyCode(keyCode);
@@ -2111,7 +2120,7 @@ class X11Window : DWindow {
         Log.d("processKeyEvent ", action, " converted key=0x", format("%08x", keyCode), " flags=0x", format("%08x", flagsConverted));
 
         debug(DebugSDL) Log.d("processKeyEvent ", action, " converted key=0x", format("%08x", keyCode), " converted flags=0x", format("%08x", flagsConverted));
-        bool res = dispatchKeyEvent(new KeyEvent(action, keyCode, flagsConverted));
+        bool res = dispatchKeyEvent(new KeyEvent(action, keyCode, flagsConverted, text));
         //            if ((keyCode & 0x10000) && (keyCode & 0xF000) != 0xF000) {
         //                dchar[1] text;
         //                text[0] = keyCode & 0xFFFF;
@@ -2624,6 +2633,11 @@ class X11Platform : Platform {
                     if (isText && event.xkey.keycode != 0 && w.isShortcutStepKey(w.convertKeyCode(cast(uint)stepKeysym))) {
                         w._downKeysyms[event.xkey.keycode] = cast(uint)stepKeysym;
                         w.processKeyEvent(KeyAction.KeyDown, cast(uint)stepKeysym, event.xkey.state);
+                    } else if (isText && event.xkey.keycode != 0 && isAltShortcut(event.xkey.state)) {
+                        // a shortcut like Alt+X, or a menu item's letter: the text only if nothing took the key (#1501)
+                        w._downKeysyms[event.xkey.keycode] = cast(uint)stepKeysym;
+                        if (!w.processKeyEvent(KeyAction.KeyDown, cast(uint)stepKeysym, event.xkey.state, dtext))
+                            w.processTextInput(dtext, event.xkey.state);
                     } else if (isText) {
                         w.processTextInput(dtext, event.xkey.state);
                     } else {
