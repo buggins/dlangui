@@ -1640,6 +1640,9 @@ class Window : CustomEventTarget {
     /// keys of the steps that aren't released yet: they may repeat, and widgets don't get their release, e.g. a button
     /// that of Space
     private uint[] _stepKeys;
+    /// keys pressed while the focused widget recorded a shortcut, until they are released: their repeats and the release
+    /// come as key events, too, when the widget has stopped recording (#1499)
+    private uint[] _recordedKeys;
     /// the text of a key of a step may come next
     private bool _stepText;
     /// set while the backend sends a key that isn't pressed by the user, e.g. to paste
@@ -1666,15 +1669,39 @@ class Window : CustomEventTarget {
     /// when the action of the shortcut opens another window
     package(dlangui) void forgetShortcutKeys() {
         _stepKeys = null;
+        _recordedKeys = null;
         _stepAlt = false;
         cancelShortcutStep();
     }
 
-    /// true if the next key event of the key belongs to a shortcut with two steps: for backends that otherwise send only
-    /// text for a key
-    bool isShortcutStepKey(uint keyCode) const {
+    /// true if the next key event of the key belongs to a shortcut with two steps, or the focused widget records a
+    /// shortcut (#1499): for backends that otherwise send only text for a key
+    bool isShortcutStepKey(uint keyCode) {
         import std.algorithm.searching : canFind;
-        return waitsForShortcutStep || _stepKeys.canFind(keyCode);
+        if (waitsForShortcutStep || _stepKeys.canFind(keyCode) || _recordedKeys.canFind(keyCode))
+            return true;
+        Widget focus = keyFocus();
+        return focus !is null && focus.recordsShortcut;
+    }
+
+    /// remembers the keys of a widget that records a shortcut until they are released
+    private void trackRecordedKeys(KeyEvent event) {
+        import std.algorithm.mutation : remove;
+        import std.algorithm.searching : canFind;
+        if (event.action == KeyAction.KeyUp) {
+            _recordedKeys = _recordedKeys.remove!(key => key == event.keyCode);
+        } else if (event.action == KeyAction.KeyDown && !_recordedKeys.canFind(event.keyCode)) {
+            Widget focus = keyFocus();
+            if (focus !is null && focus.recordsShortcut)
+                _recordedKeys ~= event.keyCode;
+        }
+    }
+
+    /// the focused widget, null if a modal popup keeps the keys from it
+    private Widget keyFocus() {
+        Widget focus = focusedWidget;
+        PopupWidget modal = modalPopup();
+        return focus !is null && (!modal || modal.isChild(focus)) ? focus : null;
     }
 
     /// false if the backend doesn't send a KeyDown for a key that types text
@@ -1764,9 +1791,8 @@ class Window : CustomEventTarget {
             }
             return true;
         }
-        Widget focus = focusedWidget;
-        PopupWidget modal = modalPopup();
-        if (focus !is null && (!modal || modal.isChild(focus)) && focus.handlesShortcutKey(keyCode, event.flags))
+        Widget focus = keyFocus();
+        if (focus !is null && focus.handlesShortcutKey(keyCode, event.flags))
             return false;
         immutable pressed = Accelerator(keyCode, event.flags);
         const(Accelerator)[] accelerators;
@@ -1826,6 +1852,7 @@ class Window : CustomEventTarget {
 
     /// dispatch keyboard event
     bool dispatchKeyEvent(KeyEvent event) {
+        trackRecordedKeys(event);
         if (hasModalWindowsAbove() || !_firstDrawCalled)
             return false;
         bool res = false;
@@ -2836,10 +2863,14 @@ unittest {
     // handles Ctrl+K itself, but not Alt+K (#1497)
     static class Terminal : Widget {
         uint[] pressed;
+        bool recording; // (#1499), until a key is pressed
+        override @property bool recordsShortcut() { return recording; }
         override bool handlesShortcutKey(uint keyCode, uint flags) { return keyCode == K && !!(flags & KeyFlag.Control); }
         override bool onKeyEvent(KeyEvent event) {
-            if (event.action == KeyAction.KeyDown)
+            if (event.action == KeyAction.KeyDown) {
                 pressed ~= event.keyCode;
+                recording = false;
+            }
             return true;
         }
     }
@@ -2988,6 +3019,22 @@ unittest {
     key(K, alt);
     key(D, alt);
     assert(run() == [altKD] && terminal.pressed.length == 2);
+    // the backend must send the keys of a widget that records a shortcut, not only their text (#1499)
+    assert(!window.isShortcutStepKey(KeyCode.KEY_X));
+    terminal.recording = true;
+    assert(window.isShortcutStepKey(KeyCode.KEY_X));
+    window.setFocus(editor);
+    assert(!window.isShortcutStepKey(KeyCode.KEY_X));
+    // the last key is held: it repeats and is released after the recording, with the focus in another widget
+    window.setFocus(terminal);
+    send(KeyAction.KeyDown, KeyCode.KEY_X);
+    assert(!terminal.recording);
+    window.setFocus(editor);
+    assert(window.isShortcutStepKey(KeyCode.KEY_X) && !window.isShortcutStepKey(KeyCode.KEY_C));
+    send(KeyAction.KeyDown, KeyCode.KEY_X);
+    assert(window.isShortcutStepKey(KeyCode.KEY_X));
+    send(KeyAction.KeyUp, KeyCode.KEY_X);
+    assert(!window.isShortcutStepKey(KeyCode.KEY_X));
 }
 
 /**
