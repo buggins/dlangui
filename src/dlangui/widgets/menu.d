@@ -142,9 +142,13 @@ class MenuItem {
         for (; end < _subitems.length - 1 && _subitems[end + 1].type == MenuItemType.Radio; end++) {
             // do nothing
         }
-        // check item with specified index, uncheck others
-        for (int i = start; i <= end; i++)
+        // check item with specified index, uncheck others; their actions too: updateActionState() copies only a changed
+        // state, so an item whose action stayed checked would never get its mark back
+        for (int i = start; i <= end; i++) {
             _subitems[i]._checked = (i == index);
+            if (_subitems[i]._action)
+                _subitems[i]._action.checked = (i == index);
+        }
     }
     /// set check for checkbox or radio button item
     @property MenuItem checked(bool flg) {
@@ -1372,6 +1376,40 @@ class PopupMenu : MenuWidgetBase {
         styleId = STYLE_POPUP_MENU;
         selectOnHover = true;
     }
+}
+
+// a radio item gets its mark back when the choice changes in the menu and then elsewhere (#1509)
+unittest {
+    import dlangui.widgets.styles : useTestTheme;
+    auto _ = useTestTheme();
+    // answers the state requests like Widget.updateActionState() in a window
+    static class TestWidget : Widget {
+        int selected = 1;
+        override bool updateActionState(Action a, bool force = false, bool allowDefault = true) {
+            const ActionState old = a.state;
+            a.state = a.id == selected ? ACTION_STATE_CHECKED : ACTION_STATE_ENABLED;
+            return a.state != old;
+        }
+        alias updateActionState = Widget.updateActionState;
+    }
+    auto widget = new TestWidget();
+    scope(exit) destroy(widget);
+    MenuItem menu = new MenuItem(null);
+    foreach (id; 1 .. 4)
+        menu.add(new MenuItem(new Action(id, "item"d)).type(MenuItemType.Radio));
+    bool[] marks() {
+        bool[] res;
+        foreach (k; 0 .. menu.subitemCount)
+            res ~= menu.subitem(k).checked;
+        return res;
+    }
+    menu.updateActionState(widget);
+    assert(marks() == [true, false, false]);
+    menu.subitem(1).checked = true; // as a click does
+    assert(marks() == [false, true, false]);
+    widget.selected = 1; // chosen elsewhere, before the menu asks again
+    menu.updateActionState(widget);
+    assert(marks() == [true, false, false]);
 }
 
 // menus ignore right button presses (#1317)
