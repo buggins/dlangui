@@ -506,6 +506,8 @@ extern (C) int UIAppMain(string[] args) {
 
     // editors reload files changed by other programs, or ask when the text has unsaved changes (#1280)
     EditBox.defaultExternalChangeMode = ExternalChangeMode.reloadUnmodified;
+    // editors ask whether to convert mixed line endings, which are kept otherwise (#1508)
+    EditBox.defaultShowMixedLineEndings = true;
 
     // create window
     Window window = Platform.instance.createWindow("DlangUI ML editor"d, null, WindowFlag.Resizable, 700, 470);
