@@ -234,6 +234,13 @@ enum EditorActions : int {
     KeepFileText,
     /// write the text to the file although another program changed or deleted it (external change message)
     SaveFile,
+
+    /// give all lines the line ending LF, CRLF or CR (mixed line endings message, #1508)
+    ConvertToLF,
+    ConvertToCRLF, /// ditto
+    ConvertToCR, /// ditto
+    /// keep the mixed line endings (mixed line endings message)
+    KeepLineEndings,
 }
 
 
@@ -274,6 +281,15 @@ const Action ACTION_EDITOR_KEEP_TEXT = new Action(EditorActions.KeepFileText, "A
 const Action ACTION_EDITOR_SAVE_FILE = new Action(EditorActions.SaveFile, "ACTION_SAVE"c);
 /// ditto
 const Action ACTION_EDITOR_OVERWRITE_FILE = new Action(EditorActions.SaveFile, "ACTION_EDITOR_OVERWRITE_FILE"c);
+
+/// buttons of the mixed line endings message of EditBox (#1508)
+const Action ACTION_EDITOR_CONVERT_TO_LF = new Action(EditorActions.ConvertToLF, "LF"d);
+/// ditto
+const Action ACTION_EDITOR_CONVERT_TO_CRLF = new Action(EditorActions.ConvertToCRLF, "CRLF"d);
+/// ditto
+const Action ACTION_EDITOR_CONVERT_TO_CR = new Action(EditorActions.ConvertToCR, "CR"d);
+/// ditto
+const Action ACTION_EDITOR_KEEP_LINE_ENDINGS = new Action(EditorActions.KeepLineEndings, "ACTION_EDITOR_KEEP_LINE_ENDINGS"c);
 
 const Action[] STD_EDITOR_ACTIONS = [ACTION_EDITOR_INSERT_NEW_LINE, ACTION_EDITOR_PREPEND_NEW_LINE,
         ACTION_EDITOR_APPEND_NEW_LINE, ACTION_EDITOR_DELETE_LINE, ACTION_EDITOR_TOGGLE_REPLACE_MODE,
@@ -1221,6 +1237,8 @@ class EditWidgetBase : ScrollWidgetBase, EditableContentListener, MenuItemAction
             measureVisibleText();
             requestLayout();
             requestActionsUpdate();
+        } else if (operation.action == EditAction.ConvertLineEndings) {
+            requestActionsUpdate(); // the text, the caret and the selection stay (#1508)
         } else if (source is this) {
             if (operation.action == EditAction.ReplaceContent) {
                 // fully replaced, e.g., loaded from file or text property is assigned
@@ -3488,6 +3506,8 @@ class EditBox : EditWidgetBase {
     override void onContentChange(EditableContent content, EditOperation operation, ref TextRange rangeBefore,
             ref TextRange rangeAfter, Object source) {
         super.onContentChange(content, operation, rangeBefore, rangeAfter, source);
+        if (operation.action != EditAction.Replace)
+            syncLineEndingsMessage();
         // reloaded, saved: the subscription follows (#1307); the content's file state is set before it notifies
         if (operation.action == EditAction.Reload || operation.action == EditAction.SaveContent)
             syncFileWatch();
@@ -5453,6 +5473,113 @@ class EditBox : EditWidgetBase {
         return true;
     }
 
+    /// id of the message EditBox shows for a text with mixed line endings (#1508)
+    enum LINE_ENDINGS_MESSAGE_ID = "line-endings";
+
+    /// The value for editors that don't set their own `showMixedLineEndings`. Off by default: applications opt in.
+    static __gshared bool defaultShowMixedLineEndings = false;
+
+    protected bool _showMixedLineEndings;
+    protected bool _showMixedLineEndingsSet;
+    // the message was answered for the line endings read last (`EditableContent.mixedLineEndingsRead`)
+    protected bool _lineEndingsAnswered;
+    protected uint _lineEndingsAnsweredFor; /// ditto
+
+    /**
+    Shows a message when a loaded or reloaded text has mixed line endings (#1508): keep them, or convert them to LF, CRLF
+    or CR, which can be undone. Without an answer, and without the message, they are kept when the text is saved.
+    Shown again when other mixed line endings are read. Not shown in read-only editors. Default:
+    `defaultShowMixedLineEndings`.
+    */
+    @property bool showMixedLineEndings() const {
+        return _showMixedLineEndingsSet ? _showMixedLineEndings : defaultShowMixedLineEndings;
+    }
+    /// ditto
+    @property EditBox showMixedLineEndings(bool show) {
+        _showMixedLineEndings = show;
+        _showMixedLineEndingsSet = true;
+        syncLineEndingsMessage();
+        return this;
+    }
+
+    alias state = typeof(super).state;
+    /// set new widget state; a disabled editor is read-only
+    override @property Widget state(uint newState) {
+        immutable bool wasEnabled = enabled;
+        super.state = newState;
+        if (_content && enabled != wasEnabled)
+            syncLineEndingsMessage();
+        return this;
+    }
+
+    alias content = typeof(super).content;
+    /// set content object
+    override @property EditWidgetBase content(EditableContent content) {
+        if (_content !is content)
+            _lineEndingsAnswered = false;
+        super.content = content;
+        syncLineEndingsMessage();
+        return this;
+    }
+
+    /// shows or hides the mixed line endings message
+    protected void syncLineEndingsMessage() {
+        immutable bool answered = _lineEndingsAnswered && _lineEndingsAnsweredFor == _content.mixedLineEndingsRead;
+        immutable bool show = showMixedLineEndings && !answered && _content.hasMixedLineEndings && !readOnly;
+        if (!show) {
+            hideMessage(LINE_ENDINGS_MESSAGE_ID);
+            return;
+        }
+        dstring text = lineEndingsMessage();
+        if (EditorMessageBar bar = findMessage(LINE_ENDINGS_MESSAGE_ID)) {
+            if (bar.message != text) // reloaded
+                bar.message = text;
+            return;
+        }
+        // the system's line ending first
+        const(Action)[] actions = SYSTEM_LINE_ENDING == LineEnding.CRLF
+            ? [ACTION_EDITOR_CONVERT_TO_CRLF, ACTION_EDITOR_CONVERT_TO_LF]
+            : [ACTION_EDITOR_CONVERT_TO_LF, ACTION_EDITOR_CONVERT_TO_CRLF];
+        actions ~= [ACTION_EDITOR_CONVERT_TO_CR, ACTION_EDITOR_KEEP_LINE_ENDINGS];
+        showMessage(LINE_ENDINGS_MESSAGE_ID, text, EditorMessageKind.Warning, actions);
+    }
+
+    /// the text of the mixed line endings message, with the number of lines of each kind
+    protected dstring lineEndingsMessage() {
+        import std.array : replace;
+        import std.conv : to;
+        size_t[LineEnding.max + 1] counts;
+        foreach (i; 0 .. _content.length)
+            counts[_content.lineEndingAt(i)]++;
+        dstring kinds;
+        foreach (le; [LineEnding.LF, LineEnding.CRLF, LineEnding.CR])
+            if (counts[le])
+                kinds ~= (kinds.length ? ", "d : ""d) ~ le.to!dstring ~ ": "d ~ counts[le].to!dstring;
+        return UIString.fromId("MIXED_LINE_ENDINGS_%s"c).value.replace("%s"d, kinds);
+    }
+
+    /// handles a button of the mixed line endings message that messageAction didn't handle; true if handled
+    protected bool handleLineEndingsAction(const Action action) {
+        LineEnding lineEnding;
+        switch (action.id) {
+            case EditorActions.ConvertToLF: lineEnding = LineEnding.LF; break;
+            case EditorActions.ConvertToCRLF: lineEnding = LineEnding.CRLF; break;
+            case EditorActions.ConvertToCR: lineEnding = LineEnding.CR; break;
+            case EditorActions.KeepLineEndings: lineEnding = LineEnding.MIXED; break;
+            default: return false;
+        }
+        if (readOnly) { // the content became read-only while the message was shown
+            syncLineEndingsMessage();
+            return true;
+        }
+        _lineEndingsAnswered = true; // also after undoing the conversion
+        _lineEndingsAnsweredFor = _content.mixedLineEndingsRead;
+        hideMessage(LINE_ENDINGS_MESSAGE_ID);
+        if (lineEnding != LineEnding.MIXED)
+            _content.convertLineEndings(lineEnding, this);
+        return true;
+    }
+
     protected ulong _externalChangeCheckTimer;
 
     /// checks the file when the editor gets the focus (also when its window is activated, #1280): right after the
@@ -5547,6 +5674,8 @@ class EditBox : EditWidgetBase {
         bool handled = messageAction.assigned && messageAction(this, bar.id, action);
         if (!handled && bar.id == EXTERNAL_CHANGE_MESSAGE_ID)
             handled = handleExternalChangeAction(action);
+        if (!handled && bar.id == LINE_ENDINGS_MESSAGE_ID)
+            handled = handleLineEndingsAction(action);
         if (!handled && !dismiss)
             handled = dispatchAction(action);
         if (dismiss) {
@@ -6467,18 +6596,103 @@ unittest {
     }
 }
 
-// the external change messages and buttons are translated in every standard language
+// the external change and line ending messages and buttons are translated in every standard language
 unittest {
     import std.algorithm : canFind;
     static immutable string[] keys = ["ACTION_EDITOR_RELOAD_FILE", "ACTION_EDITOR_KEEP_MY_TEXT",
         "ACTION_EDITOR_KEEP_TEXT", "ACTION_EDITOR_OVERWRITE_FILE", "ACTION_SAVE", "ACTION_IGNORE", "ACTION_CANCEL",
         "EXTERNAL_CHANGE_CHANGED", "EXTERNAL_CHANGE_CONFLICT", "EXTERNAL_CHANGE_DELETED",
-        "EXTERNAL_CHANGE_BEFORE_SAVE", "EXTERNAL_CHANGE_RELOAD_FAILED", "EXTERNAL_CHANGE_SAVE_FAILED"];
+        "EXTERNAL_CHANGE_BEFORE_SAVE", "EXTERNAL_CHANGE_RELOAD_FAILED", "EXTERNAL_CHANGE_SAVE_FAILED",
+        "ACTION_EDITOR_KEEP_LINE_ENDINGS", "MIXED_LINE_ENDINGS_%s"];
     static foreach (lang; ["en", "ru", "pl"]) {{
         string text = import("res/i18n/std_" ~ lang ~ ".ini");
         foreach (key; keys)
             assert(text.canFind("\n" ~ key ~ "="), lang ~ ": " ~ key);
     }}
+}
+
+// the mixed line endings message (#1508)
+unittest {
+    import std.array : replace;
+    import dlangui.core.streams : MemoryInputStream;
+    import dlangui.widgets.testenv : useTestEnvironment;
+    auto _ = useTestEnvironment();
+    auto editor = new EditBox("e");
+    scope(exit) destroy(editor);
+    alias ID = EditBox.LINE_ENDINGS_MESSAGE_ID;
+    void load(string text) {
+        assert(editor.content.load(new MemoryInputStream(cast(ubyte[])text.dup), "test"));
+    }
+    void press(const Action action) {
+        editor.findMessage(ID).onButton(action);
+    }
+    load("a\r\nb\nc\n");
+    assert(!editor.findMessage(ID)); // off by default
+    editor.showMixedLineEndings = true;
+    assert(editor.lineEndingsMessage() == UIString.fromId("MIXED_LINE_ENDINGS_%s"c).value.replace("%s"d, "LF: 2, CRLF: 1"d));
+    assert(editor.findMessage(ID).message == editor.lineEndingsMessage());
+    // converting keeps the caret and the selection, and is undone; the message doesn't come back
+    editor.setCaretPos(1, 1);
+    press(ACTION_EDITOR_CONVERT_TO_CRLF);
+    assert(!editor.findMessage(ID) && editor.content.lineEnding == LineEnding.CRLF && editor.content.modified);
+    assert(editor.caretPos.line == 1 && editor.caretPos.pos == 1);
+    editor.content.undo(editor);
+    assert(!editor.findMessage(ID) && editor.content.hasMixedLineEndings && !editor.content.modified);
+    assert(editor.caretPos.line == 1 && editor.caretPos.pos == 1);
+    // another text: asked again; Keep
+    load("a\r\nb\nc\n");
+    press(ACTION_EDITOR_KEEP_LINE_ENDINGS);
+    assert(!editor.findMessage(ID) && editor.content.hasMixedLineEndings && !editor.content.modified);
+    // not in a read-only editor, nor for one kind of line ending
+    load("a\r\nb\nc\n");
+    editor.readOnly = true;
+    assert(!editor.findMessage(ID));
+    editor.readOnly = false;
+    assert(editor.findMessage(ID));
+    // disabled after loading; the content read-only while the message is shown: nothing is converted
+    editor.enabled = false;
+    assert(!editor.findMessage(ID));
+    editor.enabled = true;
+    editor.content.readOnly = true;
+    press(ACTION_EDITOR_CONVERT_TO_LF);
+    assert(!editor.findMessage(ID) && editor.content.hasMixedLineEndings && !editor.content.modified);
+    editor.content.readOnly = false;
+    load("a\nb");
+    assert(!editor.findMessage(ID));
+}
+
+// the mixed line endings message after a reload (#1508)
+unittest {
+    import dlangui.widgets.testenv : useTestEnvironment;
+    import std.conv : to;
+    import std.file : remove, tempDir, write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    auto _ = useTestEnvironment();
+    string fn = buildPath(tempDir, "dlangui-line-endings-message-test-" ~ to!string(thisProcessID) ~ ".txt");
+    write(fn, "a\r\nb\n");
+    scope(exit) remove(fn);
+    auto editor = new EditBox("e");
+    scope(exit) destroy(editor);
+    editor.showMixedLineEndings = true;
+    alias ID = EditBox.LINE_ENDINGS_MESSAGE_ID;
+    bool shownAfterReload(string text) {
+        write(fn, text);
+        assert(editor.content.reload(editor));
+        return editor.findMessage(ID) !is null;
+    }
+    assert(editor.content.load(fn));
+    editor.findMessage(ID).onButton(ACTION_EDITOR_KEEP_LINE_ENDINGS);
+    assert(!shownAfterReload("a2\r\nb\n"));    // the same line endings
+    assert(editor.content.save() && !editor.findMessage(ID));
+    assert(shownAfterReload("a2\nb\r\n"));     // only the line endings changed
+    editor.findMessage(ID).onButton(ACTION_EDITOR_CONVERT_TO_LF);
+    assert(editor.content.save() && !editor.findMessage(ID));
+    assert(shownAfterReload("a2\r\nb\nc\n")); // converted before
+    editor.findMessage(ID).onButton(ACTION_EDITOR_KEEP_LINE_ENDINGS);
+    editor.content.undo(editor);
+    editor.content.redo(editor);
+    assert(editor.content.hasMixedLineEndings && !editor.findMessage(ID));
 }
 
 // #1290: only the save question stays, and only for a message about the same change

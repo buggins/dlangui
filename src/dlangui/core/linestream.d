@@ -87,6 +87,12 @@ public enum LineEnding : int {
     MIXED
 }
 
+/// the line ending of text files on this system
+version (Windows)
+    enum LineEnding SYSTEM_LINE_ENDING = LineEnding.CRLF;
+else
+    enum LineEnding SYSTEM_LINE_ENDING = LineEnding.LF; /// ditto
+
 /// Text file format
 struct TextFileFormat {
     /// character encoding
@@ -119,11 +125,7 @@ class OutputLineStream {
         if (_format.encoding == EncodingType.UNKNOWN || _format.encoding == EncodingType.ASCII)
             _format.encoding = EncodingType.UTF8;
         if (_format.lineEnding == LineEnding.UNKNOWN || _format.lineEnding == LineEnding.MIXED) {
-            version (Windows) {
-                _format.lineEnding = LineEnding.CRLF;
-            } else {
-                _format.lineEnding = LineEnding.LF;
-            }
+            _format.lineEnding = SYSTEM_LINE_ENDING;
         }
     }
 
@@ -197,25 +199,33 @@ class OutputLineStream {
         if (_len > MAX_BUFFER_SIZE)
             flush();
     }
-    /// write single line
+    /// write single line, with the line ending of the format
     void writeLine(dstring line) {
+        writeLine(line, _format.lineEnding);
+    }
+    /// write single line with its own line ending (files with mixed ones, #1508); `UNKNOWN`: without a line end, for the
+    /// last line of a text
+    void writeLine(dstring line, LineEnding lineEnding) {
         if (_firstLine) {
             if (_format.bom)
                 convertAndWrite("\uFEFF"d); // write BOM
             _firstLine = false;
         }
         convertAndWrite(line);
-        switch(_format.lineEnding) {
+        final switch(lineEnding) {
             case LineEnding.LF:
                 convertAndWrite("\n"d);
                 break;
             case LineEnding.CR:
                 convertAndWrite("\r"d);
                 break;
-            default:
             case LineEnding.CRLF:
                 convertAndWrite("\r\n"d);
                 break;
+            case LineEnding.UNKNOWN:
+                break;
+            case LineEnding.MIXED:
+                assert(0, "not the line ending of a line");
         }
     }
     /// close stream
@@ -260,9 +270,11 @@ class LineStream {
     private dchar[] _textBuf; // text buffer
     private bool _eof; // end of file, no more lines
     protected bool _bomDetected;
-    protected int _crCount;
-    protected int _lfCount;
-    protected int _crlfCount;
+    // lines read so far by their line ending
+    private uint _crCount;
+    private uint _lfCount;
+    private uint _crlfCount;
+    private LineEnding _lineEnding = LineEnding.UNKNOWN;
 
     /// Returns file name
     @property string filename() { return _filename; }
@@ -271,20 +283,18 @@ class LineStream {
     /// Returns file encoding EncodingType
     @property EncodingType encoding() { return _encoding; }
 
+    /// Returns the line ending of the last line read; `UNKNOWN` if it has none (at the end of the text)
+    @property LineEnding lineEnding() { return _lineEnding; }
+
+    /// Returns the format of the text read so far; its line ending is `MIXED` if the lines have different ones,
+    /// `UNKNOWN` if there are none (a single line without a line end)
     @property TextFileFormat textFormat() {
-        LineEnding le = LineEnding.CRLF;
-        if (_crlfCount) {
-            if (_crCount == _lfCount)
-                le = LineEnding.CRLF;
-            else
-                le = LineEnding.MIXED;
-        } else if (_crCount > _lfCount) {
-            le = LineEnding.CR;
-        } else if (_lfCount > _crCount) {
-            le = LineEnding.LF;
-        } else {
-            le = LineEnding.MIXED;
-        }
+        immutable int kinds = (_crCount > 0) + (_lfCount > 0) + (_crlfCount > 0);
+        LineEnding le = kinds > 1 ? LineEnding.MIXED
+            : _crlfCount ? LineEnding.CRLF
+            : _crCount ? LineEnding.CR
+            : _lfCount ? LineEnding.LF
+            : LineEnding.UNKNOWN;
         TextFileFormat res = TextFileFormat(_encoding, le, _bomDetected);
         return res;
     }
@@ -465,6 +475,7 @@ class LineStream {
             return null;
         }
         _line++;
+        _lineEnding = LineEnding.UNKNOWN;
         uint p = 0;
         uint eol = LINE_POSITION_UNDEFINED;
         uint eof = LINE_POSITION_UNDEFINED;
@@ -505,12 +516,12 @@ class LineStream {
                     if (ch2 == '\n') { // LF
                         // CRLF
                         eol = p + 2;
-                        _lfCount++;
-                        _crCount++;
+                        _lineEnding = LineEnding.CRLF;
                         _crlfCount++;
                     } else {
                         // just CR
                         eol = p + 1;
+                        _lineEnding = LineEnding.CR;
                         _crCount++;
                     }
                     break;
@@ -518,6 +529,7 @@ class LineStream {
                     // single char eoln
                     lastchar = p;
                     eol = p + 1;
+                    _lineEnding = LineEnding.LF; // also for the Unicode line and paragraph separators
                     _lfCount++;
                     break;
                 } else if (ch == 0x001A) {

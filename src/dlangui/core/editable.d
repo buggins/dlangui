@@ -245,6 +245,9 @@ enum EditAction {
     /// replaced with the file's content on disk (`EditableContent.reload()`, #1279): an undoable edit like Replace,
     /// after which the content is saved; editors keep the caret where it was, clamped to the new text
     Reload,
+    /// converted the line endings of the file (`EditableContent.convertLineEndings()`, #1508): an undoable edit that
+    /// doesn't change the text itself; its ranges are empty
+    ConvertLineEndings,
 }
 
 /// values for editable line state
@@ -267,6 +270,13 @@ private struct RemovedLineIcon {
     uint clearCount;
     /// the line it was moved to, -1 if it was removed
     int joinedLine = -1;
+}
+
+/// the line endings of a whole text (#1508)
+private struct LineEndingState {
+    LineEnding kind;
+    /// one per line if `kind` is `MIXED`, else empty
+    LineEnding[] lines;
 }
 
 /// edit operation details for EditableContent
@@ -304,6 +314,13 @@ class EditOperation {
     /// line icons undoing the operation removed (on lines it had inserted) or moved onto a joined line: redoing it
     /// puts them back (#1388, #1390)
     private RemovedLineIcon[] _removedByUndoLineIcons;
+
+    /// the line endings between the lines of the old range, if the text had mixed ones (#1508)
+    private LineEnding[] _oldLineEndings;
+    /// the line endings of the whole text before and after a reload or a conversion (`_changesLineEndings`)
+    private LineEndingState _lineEndingsBefore;
+    private LineEndingState _lineEndingsAfter; /// ditto
+    private bool _changesLineEndings; /// ditto
 
     this(EditAction action) {
         _action = action;
@@ -585,7 +602,9 @@ class EditableContent {
     }
 
     @property bool modified() {
-        return _undoBuffer.modified;
+        // undo and redo of a reload or a conversion can bring back other line endings than those saved since (#1508)
+        return _undoBuffer.modified || _savedLineEndings.kind != _format.lineEnding
+            || _savedLineEndings.lines != _lineEndings;
     }
 
     protected UndoBuffer _undoBuffer;
@@ -820,6 +839,7 @@ class EditableContent {
     @property EditableContent text(dstring newContent) {
         clearUndo();
         _lines.length = 0;
+        forgetLineEndings();
         _invalidCharCount = 0;
         _invalidCharPositions = null;
         if (_multiline) {
@@ -841,6 +861,7 @@ class EditableContent {
         clearUndo();
         _lines.length = 0;
         _tokenProps.length = 0; // per-line arrays follow the lines
+        forgetLineEndings();
         clearEditMarks();
         _invalidCharCount = 0;
         _invalidCharPositions = null;
@@ -1104,6 +1125,11 @@ class EditableContent {
     void handleContentChange(EditOperation op, ref TextRange rangeBefore, ref TextRange rangeAfter, Object source) {
         immutable undoRedo = _undoRedo; // this change only: not an edit a listener makes
         _undoRedo = UndoRedo.none;
+        if (op.action == EditAction.ConvertLineEndings) { // the text, its highlighting and the line icons stay
+            if (contentChanged.assigned)
+                contentChanged(this, op, rangeBefore, rangeAfter, source);
+            return;
+        }
         if (op.action != EditAction.SaveContent)
             newRevision();
         // update highlight if necessary: all lines of a new content (load(), the text setter; #1340: only the first
@@ -1268,8 +1294,120 @@ class EditableContent {
         }
     }
 
+    /// the line ending of each line of a text with mixed ones (#1508), else empty; only the last line may have none
+    /// (`UNKNOWN`)
+    private LineEnding[] _lineEndings;
+
+    /// the line ending the text is saved with: `MIXED` if each line keeps its own (`lineEndingAt()`), `UNKNOWN` if the
+    /// file had none (saved with the system's)
+    @property LineEnding lineEnding() const @safe pure nothrow @nogc {
+        return _format.lineEnding;
+    }
+
+    /// the text has mixed line endings, which saving keeps (#1508); `convertLineEndings()` makes them the same
+    @property bool hasMixedLineEndings() const @safe pure nothrow @nogc {
+        return _lineEndings.length > 0;
+    }
+
+    /// the line ending a line is saved with; `UNKNOWN` for the last line of a text with mixed ones if it has none
+    LineEnding lineEndingAt(int lineIndex) const @safe pure nothrow @nogc {
+        if (lineIndex >= 0 && lineIndex < _lineEndings.length)
+            return _lineEndings[lineIndex];
+        return isLineEndingOfLine(_format.lineEnding) ? _format.lineEnding : SYSTEM_LINE_ENDING;
+    }
+
+    private static bool isLineEndingOfLine(LineEnding le) @safe pure nothrow @nogc {
+        return le != LineEnding.MIXED && le != LineEnding.UNKNOWN;
+    }
+
+    /**
+    Gives all lines the same line ending (`LF`, `CRLF` or `CR`) as one undoable edit (`EditAction.ConvertLineEndings`,
+    #1508): the text is then modified, and saved with them. The last line gets a line end too, as in every text without
+    mixed line endings. Returns false if there is nothing to convert.
+    */
+    bool convertLineEndings(LineEnding lineEnding, Object source = null)
+    in { assert(isLineEndingOfLine(lineEnding)); }
+    do {
+        if (_readOnly)
+            throw new Exception("content is readonly");
+        if (_format.lineEnding == lineEnding && !hasMixedLineEndings)
+            return false;
+        auto op = new EditOperation(EditAction.ConvertLineEndings);
+        op._changesLineEndings = true;
+        op._lineEndingsBefore = lineEndingState();
+        op._lineEndingsAfter = LineEndingState(lineEnding);
+        applyLineEndings(op._lineEndingsAfter);
+        _undoBuffer.saveForUndo(op);
+        TextRange none;
+        handleContentChange(op, none, none, source ? source : this);
+        return true;
+    }
+
+    private LineEndingState lineEndingState() const {
+        return LineEndingState(_format.lineEnding, _lineEndings.dup); // edits change the array in place
+    }
+
+    private void applyLineEndings(const LineEndingState state) {
+        _format.lineEnding = state.kind;
+        _lineEndings = state.lines.dup;
+        assert(!_lineEndings.length || _lineEndings.length == _lines.length);
+    }
+
+    /// the text is replaced: its lines have no line endings of their own any more
+    private void forgetLineEndings() {
+        _lineEndings = null;
+        if (_format.lineEnding == LineEnding.MIXED)
+            _format.lineEnding = LineEnding.UNKNOWN;
+        _savedLineEndings = lineEndingState();
+    }
+
+    /// the line endings of the saved text (`modified`)
+    private LineEndingState _savedLineEndings;
+
+    /// the text, with its line endings, is the saved one
+    private void setSaved() {
+        _undoBuffer.saved();
+        _savedLineEndings = lineEndingState();
+    }
+
+    private uint _mixedLineEndingsRead;
+
+    /// changes when a file with mixed line endings is loaded, or reloaded with other ones than the text had: a question
+    /// about them is asked again (#1508)
+    @property uint mixedLineEndingsRead() const @safe pure nothrow @nogc {
+        return _mixedLineEndingsRead;
+    }
+
+    /// The line endings of a text with mixed ones follow an edit that replaces the lines of `before` with those of
+    /// `after`: the last line keeps the line ending it has, the ones before it get `restored` (the undo of an edit that
+    /// removed them), else those of the old lines in their order, further lines that of the line before.
+    private void replaceLineEndings(const TextRange before, const TextRange after, const(LineEnding)[] restored) {
+        import std.array : replaceInPlace;
+        if (!_lineEndings.length)
+            return;
+        immutable size_t start = before.start.line;
+        immutable size_t oldBreaks = before.lines - 1;
+        immutable size_t newBreaks = after.lines - 1;
+        if (restored.length == newBreaks && newBreaks > 0) {
+            replaceInPlace(_lineEndings, start, start + oldBreaks, restored);
+            return;
+        }
+        if (newBreaks <= oldBreaks) {
+            replaceInPlace(_lineEndings, start + newBreaks, start + oldBreaks, cast(LineEnding[])null);
+            return;
+        }
+        LineEnding inherited = _lineEndings[oldBreaks ? start + oldBreaks - 1 : start];
+        if (inherited == LineEnding.UNKNOWN) // the last line, without a line end
+            inherited = start > 0 ? _lineEndings[start - 1] : SYSTEM_LINE_ENDING;
+        auto added = new LineEnding[newBreaks - oldBreaks];
+        added[] = inherited;
+        replaceInPlace(_lineEndings, start + oldBreaks, start + oldBreaks, added);
+    }
+
     /// inserts or removes lines, removes text in range
-    protected void replaceRange(TextRange before, TextRange after, dstring[] newContent, EditStateMark[] marks = null) {
+    protected void replaceRange(TextRange before, TextRange after, dstring[] newContent, EditStateMark[] marks = null,
+            const(LineEnding)[] lineEndings = null) {
+        replaceLineEndings(before, after, lineEndings);
         dstring firstLineBefore = line(before.start.line);
         dstring lastLineBefore = before.singleLine ? firstLineBefore : line(before.end.line);
         dstring firstLineHead = before.start.pos > 0 && before.start.pos <= firstLineBefore.length ? firstLineBefore[0..before.start.pos] : ""d;
@@ -1530,10 +1668,14 @@ class EditableContent {
             op.newRange = rangeAfter;
             op.oldContent = oldcontent;
             op.oldEditMarks = oldmarks;
+            if (_lineEndings.length)
+                op._oldLineEndings = _lineEndings[rangeBefore.start.line .. rangeBefore.end.line].dup;
             replaceRange(rangeBefore, rangeAfter, newcontent);
+            if (op._changesLineEndings)
+                applyLineEndings(op._lineEndingsAfter);
             _undoBuffer.saveForUndo(op);
             if (markSaved)
-                _undoBuffer.saved();
+                setSaved();
             handleContentChange(op, rangeBefore, rangeAfter, source);
         }
     }
@@ -1570,12 +1712,20 @@ class EditableContent {
         if (_readOnly)
             throw new Exception("content is readonly");
         EditOperation op = _undoBuffer.undo();
+        if (op.action == EditAction.ConvertLineEndings) {
+            applyLineEndings(op._lineEndingsBefore);
+            TextRange none;
+            handleContentChange(op, none, none, source ? source : this);
+            return true;
+        }
         TextRange rangeBefore = op.newRange;
         dstring[] newcontent = op.oldContent;
         EditStateMark[] newmarks = op.oldEditMarks; //_undoBuffer.savedInUndo() ?  : null;
         TextRange rangeAfter = op.range;
         //Log.d("Undoing op rangeBefore=", rangeBefore, " contentBefore=`", op.content, "` rangeAfter=", rangeAfter, " contentAfter=`", newcontent, "`");
-        replaceRange(rangeBefore, rangeAfter, newcontent, newmarks);
+        replaceRange(rangeBefore, rangeAfter, newcontent, newmarks, op._oldLineEndings);
+        if (op._changesLineEndings)
+            applyLineEndings(op._lineEndingsBefore);
         auto outerUndoRedoOp = _undoRedoOp; // a listener may undo or redo
         _undoRedoOp = op;
         scope(exit) _undoRedoOp = outerUndoRedoOp;
@@ -1592,11 +1742,21 @@ class EditableContent {
         if (_readOnly)
             throw new Exception("content is readonly");
         EditOperation op = _undoBuffer.redo();
+        if (op.action == EditAction.ConvertLineEndings) {
+            applyLineEndings(op._lineEndingsAfter);
+            TextRange none;
+            handleContentChange(op, none, none, source ? source : this);
+            return true;
+        }
         TextRange rangeBefore = op.range;
         dstring[] newcontent = op.content;
         TextRange rangeAfter = op.newRange;
         //Log.d("Redoing op rangeBefore=", rangeBefore, " contentBefore=`", op.oldContent, "` rangeAfter=", rangeAfter, " contentAfter=`", newcontent, "`");
+        // a reload may have changed them since the edit was made (#1508)
+        op._oldLineEndings = _lineEndings.length ? _lineEndings[rangeBefore.start.line .. rangeBefore.end.line].dup : null;
         replaceRange(rangeBefore, rangeAfter, newcontent);
+        if (op._changesLineEndings)
+            applyLineEndings(op._lineEndingsAfter);
         auto outerUndoRedoOp = _undoRedoOp; // a listener may undo or redo
         _undoRedoOp = op;
         scope(exit) _undoRedoOp = outerUndoRedoOp;
@@ -1608,6 +1768,7 @@ class EditableContent {
     /// clear undo/redp history
     void clearUndo() {
         _undoBuffer.clear();
+        _savedLineEndings = lineEndingState();
     }
 
     protected string _filename;
@@ -1833,6 +1994,7 @@ class EditableContent {
     // text decoded from a stream, not yet in the content
     protected static struct DecodedText {
         dstring[] lines; // none for an empty file
+        LineEnding[] lineEndings; // of each line if they are mixed (#1508), else empty
         TextFileFormat format;
         uint invalidCharCount;
         LineStream.InvalidCharPosition[] invalidCharPositions;
@@ -1846,12 +2008,15 @@ class EditableContent {
             if (s is null)
                 break;
             decoded.lines ~= s.idup;
+            decoded.lineEndings ~= lines.lineEnding;
         }
         if (lines.errorCode != 0) {
             Log.e("Error ", lines.errorCode, " ", lines.errorMessage, " -- at line ", lines.errorLine, " position ", lines.errorPos);
             return false;
         }
         decoded.format = lines.textFormat;
+        if (decoded.format.lineEnding != LineEnding.MIXED)
+            decoded.lineEndings = null;
         decoded.invalidCharCount = lines.invalidCharCount;
         decoded.invalidCharPositions = lines.invalidCharPositions.dup;
         if (decoded.invalidCharCount)
@@ -1955,6 +2120,10 @@ class EditableContent {
         if (!decoded.lines.length)
             decoded.lines ~= ""d;
         // the file's state first: listeners of the reload edit see it
+        LineEndingState lineEndingsBefore = lineEndingState();
+        auto lineEndingsAfter = LineEndingState(decoded.format.lineEnding, decoded.lineEndings);
+        if (decoded.lineEndings.length && decoded.lineEndings != _lineEndings)
+            _mixedLineEndingsRead++;
         _format = decoded.format;
         _invalidCharCount = decoded.invalidCharCount;
         _invalidCharPositions = decoded.invalidCharPositions;
@@ -1972,9 +2141,13 @@ class EditableContent {
             auto op = new EditOperation(EditAction.Reload);
             op._range = range;
             op._content = content; // the decoded lines, not copied again
+            op._changesLineEndings = true; // undo restores them with the text (#1508)
+            op._lineEndingsBefore = lineEndingsBefore;
+            op._lineEndingsAfter = lineEndingsAfter;
             applyReplace(op, source, true);
         } else {
-            _undoBuffer.saved();
+            applyLineEndings(lineEndingsAfter);
+            setSaved();
         }
         notifyContentSaved();
         return true;
@@ -1986,6 +2159,7 @@ class EditableContent {
         clear();
         _filename = fname;
         _format = TextFileFormat.init;
+        _savedLineEndings = lineEndingState(); // clear() took those of the previous file
         _fileState = FileState.init;
         _fileStateUncertain = false;
         _fileContent = null;
@@ -2002,9 +2176,12 @@ class EditableContent {
             // EOF; an empty file has no lines, but content needs at least one
             ensureLineExists();
             _format = decoded.format;
+            _lineEndings = decoded.lineEndings;
+            if (_lineEndings.length)
+                _mixedLineEndingsRead++;
             _invalidCharCount = decoded.invalidCharCount;
             _invalidCharPositions = decoded.invalidCharPositions;
-            _undoBuffer.clear();
+            clearUndo();
             debug(FileFormats)Log.d("loaded file:", filename, " format detected:", _format);
             notifyContentReplaced();
             return true;
@@ -2030,6 +2207,7 @@ class EditableContent {
         // nothing of a previous file stays, also if this load fails: the content is the (empty) text of this file
         _filename = filename;
         _format = TextFileFormat.init;
+        _savedLineEndings = lineEndingState(); // clear() took those of the previous file
         _fileState = FileState.init;
         _fileStateUncertain = false;
         _fileContent = null;
@@ -2149,8 +2327,13 @@ class EditableContent {
     protected ubyte[] encodeText(string filename, TextFileFormat format) {
         auto mem = new MemoryOutputStream();
         OutputLineStream writer = new OutputLineStream(mem, filename, format);
-        for (int i = 0; i < _lines.length; i++)
-            writer.writeLine(_lines[i]);
+        immutable bool mixed = format.lineEnding == LineEnding.MIXED && _lineEndings.length == _lines.length;
+        foreach (i, line; _lines) {
+            if (mixed)
+                writer.writeLine(line, _lineEndings[i]); // each line keeps its own (#1508)
+            else
+                writer.writeLine(line);
+        }
         writer.close();
         return mem.data;
     }
@@ -2158,7 +2341,9 @@ class EditableContent {
     // after the text was written completely: the content is saved
     protected void markSaved(TextFileFormat format) {
         _format = format;
-        _undoBuffer.saved();
+        if (format.lineEnding != LineEnding.MIXED)
+            _lineEndings = null; // saved with one line ending for all lines
+        setSaved();
         _invalidCharCount = 0; // the saved file has U+FFFD instead of the invalid bytes
         _invalidCharPositions = null;
         notifyContentSaved();
@@ -3818,4 +4003,145 @@ unittest {
     setText("l0\nl1\nl2"d, false);
     replace(1, 1, 1, 1, ["X"d, "Y"d]);
     assert(content.text == "l0\nlX\nY1\nl2"d && bp1.line == 1);
+}
+
+// mixed line endings are kept, and follow their lines (#1508)
+unittest {
+    import std.exception : assertThrown;
+    static EditableContent loaded(string text) {
+        auto content = new EditableContent(true);
+        assert(content.load(new MemoryInputStream(cast(ubyte[])text.dup), "test"));
+        return content;
+    }
+    static string saved(EditableContent content) {
+        return cast(string)content.encodeText("test", content._format).idup;
+    }
+    static void replace(EditableContent content, int line, int pos, int endLine, int endPos, dstring[] text...) {
+        content.performOperation(new EditOperation(EditAction.Replace,
+                TextRange(TextPosition(line, pos), TextPosition(endLine, endPos)), text), null);
+    }
+    // an edit, its undo and its redo
+    static void check(string before, string after, int line, int pos, int endLine, int endPos, dstring[] text...) {
+        auto content = loaded(before);
+        scope(exit) destroy(content);
+        replace(content, line, pos, endLine, endPos, text);
+        assert(saved(content) == after, saved(content));
+        content.undo(null);
+        assert(saved(content) == before, saved(content));
+        content.redo(null);
+        assert(saved(content) == after, saved(content));
+        content.undo(null);
+        assert(saved(content) == before, saved(content));
+    }
+    // saved as loaded; LF and CR without CRLF, and as many CR as LF beside CRLF, are mixed too
+    foreach (text; ["a\r\nb\nc\n", "a\nb\rc", "a\r\nb\nc\r", "a\r\r\nb\n", "a\r\n\nb", "\n\r\n"]) {
+        auto content = loaded(text);
+        scope(exit) destroy(content);
+        assert(content.hasMixedLineEndings && content.lineEnding == LineEnding.MIXED);
+        assert(saved(content) == text, text);
+    }
+    // one kind, or none: not mixed, saved as before
+    foreach (c; [["a\nb", "a\nb\n"], ["a\r\nb\r\n", "a\r\nb\r\n"], ["a\rb\r", "a\rb\r"],
+            ["a", SYSTEM_LINE_ENDING == LineEnding.CRLF ? "a\r\n" : "a\n"]]) {
+        auto content = loaded(c[0]);
+        scope(exit) destroy(content);
+        assert(!content.hasMixedLineEndings && content.lineEnding != LineEnding.MIXED);
+        assert(saved(content) == c[1], c[0]);
+    }
+    enum M = "a\r\nb\nc\rd";
+    check(M, "aX\r\nb\nc\rd", 0, 1, 0, 1, "X"d);                 // within a line
+    check(M, "a\r\n\r\nb\nc\rd", 0, 1, 0, 1, ""d, ""d);           // Enter at the end of a line
+    check(M, "a\r\nb\n1\n2\nc\rd", 1, 1, 1, 1, ""d, "1"d, "2"d);  // more lines
+    check(M, "a\r\nb\nc\rd\r", 3, 1, 3, 1, ""d, ""d);              // after the last line, which has no line end
+    check(M, "a\r\nb\nc\rd\re", 3, 1, 3, 1, ""d, "e"d);
+    check(M, "ab\nc\rd", 0, 1, 1, 0, ""d);                         // joined lines
+    check(M, "a\r\nc\rd", 1, 0, 2, 0, ""d);                       // a deleted line
+    check(M, "a\r\nb\nc", 2, 1, 3, 1, ""d);                       // the last line
+    check(M, "\ta\r\n\tb\n\tc\rd", 0, 0, 2, 1, "\ta"d, "\tb"d, "\tc"d); // indented lines
+    check(M, "x\r\ny\ny2\ny3\nz\rd", 0, 0, 2, 1, "x"d, "y"d, "y2"d, "y3"d, "z"d); // more lines than before
+    check(M, "x", 0, 0, 3, 1, "x"d);                              // everything
+    // converted: an edit that can be undone, and leaves the text, its positions and the caret alone
+    auto content = loaded(M);
+    scope(exit) destroy(content);
+    immutable revision = content.revision;
+    assert(content.convertLineEndings(LineEnding.CRLF) && content.modified && !content.hasMixedLineEndings);
+    assert(saved(content) == "a\r\nb\r\nc\r\nd\r\n" && content.revision == revision);
+    assert(!content.convertLineEndings(LineEnding.CRLF)); // nothing to do
+    replace(content, 1, 1, 1, 1, ""d, "new"d);
+    content.undo(null);
+    content.undo(null);
+    assert(saved(content) == M && !content.modified);
+    content.redo(null);
+    assert(content.lineEnding == LineEnding.CRLF && content.modified);
+    content.undo(null);
+    // an edit before the conversion is undone after it
+    replace(content, 0, 0, 1, 0, ""d);
+    content.convertLineEndings(LineEnding.LF);
+    content.undo(null);
+    content.undo(null);
+    assert(saved(content) == M);
+    content.readOnly = true;
+    assertThrown(content.convertLineEndings(LineEnding.LF));
+    content.readOnly = false;
+    // a new text has no mixed line endings any more
+    content.text = "a\nb"d;
+    assert(!content.hasMixedLineEndings && content.lineEnding == LineEnding.UNKNOWN);
+}
+
+// mixed line endings in files: saved, reloaded, with one line ending in another format (#1508)
+unittest {
+    import std.file : read, remove, tempDir, write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    string fn = buildPath(tempDir, "dlangui-line-endings-test-" ~ to!string(thisProcessID) ~ ".txt");
+    write(fn, "a\r\nb\nc\n");
+    scope(exit) remove(fn);
+    auto content = new EditableContent(true);
+    scope(exit) destroy(content);
+    assert(content.load(fn) && content.save() && read(fn) == "a\r\nb\nc\n" && content.hasMixedLineEndings);
+    // reloaded: the file's, undone with the text
+    write(fn, "a\nb\r\nc\r\nd\r\n");
+    assert(content.reload() && content.save() && read(fn) == "a\nb\r\nc\r\nd\r\n");
+    content.undo(null);
+    assert(content.save() && read(fn) == "a\r\nb\nc\n");
+    content.redo(null);
+    assert(content.save() && read(fn) == "a\nb\r\nc\r\nd\r\n");
+    // only the line endings changed
+    write(fn, "a\nb\nc\r\nd\n");
+    assert(content.reload() && !content.modified && content.save() && read(fn) == "a\nb\nc\r\nd\n");
+    write(fn, "a\nb\nc\nd\n");
+    assert(content.reload() && !content.hasMixedLineEndings && content.save() && read(fn) == "a\nb\nc\nd\n");
+    // redone over line endings that were saved or read since: modified
+    write(fn, "a\r\nb\n");
+    assert(content.load(fn) && content.convertLineEndings(LineEnding.LF) && content.save() && !content.modified);
+    write(fn, "a\r\nb\r\n");
+    assert(content.reload() && !content.modified);
+    content.undo(null);
+    assert(content.modified);
+    content.redo(null);
+    assert(content.lineEnding == LineEnding.LF && content.modified);
+    assert(content.save() && !content.modified && read(fn) == "a\nb\n");
+    // a file that doesn't exist after one with CRLF: an empty text, not modified
+    write(fn, "a\r\n");
+    assert(content.load(fn) && !content.load(fn ~ ".missing") && !content.modified);
+    // an edit that is redone and undone after a reload that changed only the line endings
+    write(fn, "a\r\nb\nc\n");
+    assert(content.load(fn));
+    content.performOperation(new EditOperation(EditAction.Replace,
+            TextRange(TextPosition(0, 1), TextPosition(1, 0)), [""d]), null);
+    content.undo(null);
+    write(fn, "a\nb\r\nc\n");
+    assert(content.reload() && content.redo(null) && content.text == "ab\nc"d && content.undo(null));
+    assert(!content.modified && content.save() && read(fn) == "a\nb\r\nc\n");
+    // a new text after a conversion isn't modified
+    content.convertLineEndings(LineEnding.CR);
+    content.text = "x"d;
+    assert(!content.modified);
+    // saved with one line ending, in UTF-16 with each line's own
+    write(fn, "a\r\nb\n");
+    assert(content.load(fn));
+    assert(content.save(fn, TextFileFormat(EncodingType.UTF16LE, LineEnding.MIXED, false)));
+    assert(read(fn) == cast(ubyte[])"a\0\r\0\n\0b\0\n\0");
+    assert(content.save(fn, TextFileFormat(EncodingType.UTF8, LineEnding.LF, false)));
+    assert(read(fn) == "a\nb\n" && !content.hasMixedLineEndings && content.lineEnding == LineEnding.LF);
 }
