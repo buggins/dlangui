@@ -1372,6 +1372,14 @@ class ListWidget : WidgetGroup, OnScrollHandler, OnAdapterChangeHandler {
         }
     }
 
+    private @property bool isInPopup() {
+        import dlangui.widgets.popup : PopupWidget;
+        for (Widget w = parent; w; w = w.parent)
+            if (cast(PopupWidget)w)
+                return true;
+        return false;
+    }
+
     /// list navigation using keys
     override bool onKeyEvent(KeyEvent event) {
         if (itemCount == 0)
@@ -1409,7 +1417,10 @@ class ListWidget : WidgetGroup, OnScrollHandler, OnAdapterChangeHandler {
                 // TODO
             }
         }
-        if ((event.keyCode == KeyCode.SPACE || event.keyCode == KeyCode.RETURN)) {
+        // with Ctrl, Alt or Cmd they are left to shortcuts (#1521); not in a popup, e.g. of a combo box: Ctrl+Enter would
+        // accept a dialog behind it without taking the item
+        if ((event.keyCode == KeyCode.SPACE || event.keyCode == KeyCode.RETURN)
+                && (!event.hasCommandModifier || isInPopup)) {
             if (event.action == KeyAction.KeyDown && enabled) {
                 if (itemEnabled(_selectedItemIndex)) {
                     itemClicked(_selectedItemIndex);
@@ -1876,6 +1887,30 @@ unittest {
         list.onMouseEvent(move);
         assert(list.selectedItemIndex == 2 && list.focusRequests == focusRequests);
     }
+    // Enter and Space click the selected item; with Ctrl, Alt or Cmd they are left to shortcuts (#1521)
+    int keyClicks;
+    list.itemClick = delegate(Widget source, int itemIndex) {
+        keyClicks++;
+        return true;
+    };
+    foreach (keyCode; [KeyCode.RETURN, KeyCode.SPACE]) {
+        bool key(uint flags) {
+            auto event = new KeyEvent(KeyAction.KeyDown, keyCode, flags);
+            scope(exit) destroy(event);
+            return list.onKeyEvent(event);
+        }
+        keyClicks = 0;
+        assert(key(0) && key(KeyFlag.Shift) && keyClicks == 2);
+        assert(!key(KeyFlag.Alt | KeyFlag.LAlt) && !key(KeyFlag.Control) && !key(KeyFlag.Menu) && keyClicks == 2);
+        // in a popup it takes them all, else a dialog behind it would get Ctrl+Enter
+        import dlangui.widgets.popup : PopupWidget;
+        auto popup = new PopupWidget(new Widget(), null);
+        scope(exit) destroy(popup);
+        list.parent = popup;
+        scope(exit) list.parent = null;
+        assert(key(KeyFlag.Control) && key(KeyFlag.Alt) && keyClicks == 4);
+    }
+    list.itemClick.clear();
     // only the left button clicks an item, on its release or with clickOnButtonDown on its press (#1317)
     int[] clicked;
     list.itemClick = delegate(Widget source, int itemIndex) {

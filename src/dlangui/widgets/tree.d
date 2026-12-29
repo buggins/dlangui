@@ -1016,6 +1016,8 @@ class TreeItemWidget : HorizontalLayout {
         switch (event.keyCode) with(KeyCode) {
             case SPACE:
             case RETURN:
+                if (event.hasCommandModifier)
+                    return false; // left to shortcuts (#1521)
                 if (_item.hasChildren)
                     _item.toggleExpand(_item);
                 else
@@ -1671,7 +1673,9 @@ class TreeRowsWidget : Widget {
     override bool onKeyEvent(KeyEvent event) {
         if (_treeWidget.onKey(this, event))
             return true;
-        if (event.action == KeyAction.KeyDown && (event.keyCode == KeyCode.SPACE || event.keyCode == KeyCode.RETURN)) {
+        // with Ctrl, Alt or Cmd they are left to shortcuts (#1521)
+        if (event.action == KeyAction.KeyDown && (event.keyCode == KeyCode.SPACE || event.keyCode == KeyCode.RETURN)
+                && !event.hasCommandModifier) {
             TreeItems items = _treeWidget._tree;
             if (TreeItem item = items ? items.selectedItem : null) {
                 if (item.hasChildren)
@@ -2965,6 +2969,8 @@ unittest {
     lz.clear();
     lz.lazyChildren = true;
     tree.selectItem(lz, false);
+    foreach (flags; [KeyFlag.Alt, KeyFlag.Control, KeyFlag.Menu]) // shortcuts (#1521)
+        assert(!tree.rows.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.RETURN, flags)) && filled == 2);
     tree.rows.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.RETURN, 0));
     assert(filled == 3 && lz.expanded && activations == 2);
     tree.selectItem(a, false); // removing the selected item would select and show c
