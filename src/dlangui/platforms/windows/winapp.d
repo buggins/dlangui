@@ -2392,12 +2392,12 @@ LRESULT WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
                         int dx = rect.right - rect.left;
                         int dy = rect.bottom - rect.top;
                         WindowState state = WindowState.unspecified;
-                        if (IsZoomed(hwnd))
+                        if (window._fullscreen && IsWindowVisible(hwnd))
+                            state = WindowState.fullscreen; // #1196; also if another program maximized it (#1520)
+                        else if (IsZoomed(hwnd))
                             state = WindowState.maximized;
-                        else if (IsIconic(hwnd))
-                            state = WindowState.minimized;
                         else if (IsWindowVisible(hwnd))
-                            state = window._fullscreen ? WindowState.fullscreen : WindowState.normal; // #1196
+                            state = WindowState.normal;
                         else
                             state = WindowState.hidden;
                         // the position reached: WINDOWPOS has the position passed, also with SWP_NOMOVE (e.g. the
@@ -2576,6 +2576,15 @@ LRESULT WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
             if (window !is null && lParam && window.dpiScaledSize(cast(uint)wParam, *cast(SIZE*)lParam))
                 return TRUE;
             return FALSE;
+        case WM_SYSCOMMAND:
+            // a fullscreen window stays fullscreen: it has no maximize button, but e.g. a window manager can send this
+            // (#1520). A minimized one is restored by it, to fullscreen
+            if (window !is null && window._fullscreen && (wParam & 0xFFF0) == SC_MAXIMIZE) {
+                if (IsIconic(hwnd))
+                    ShowWindow(hwnd, SW_RESTORE);
+                return 0;
+            }
+            break;
         case WM_DPICHANGED:
             // the window moved to a monitor with another scale, or the scale changed (#1163)
             if (window !is null)
