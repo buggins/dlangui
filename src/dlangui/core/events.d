@@ -1554,6 +1554,8 @@ class KeyEvent {
     @property bool hasModifiers() { return !noModifiers; }
     /// returns modifier flags filtered for KeyFlag.Control | KeyFlag.Alt | KeyFlag.Menu | KeyFlag.Shift only
     @property uint modifiers() { return (_flags & (KeyFlag.Control | KeyFlag.Alt | KeyFlag.Menu | KeyFlag.Shift)); }
+    /// returns true if Ctrl, Alt or the Menu/Win/Cmd key is pressed: then e.g. Enter is a shortcut, not the key of a list (#1521)
+    @property bool hasCommandModifier() { return (_flags & (KeyFlag.Control | KeyFlag.Alt | KeyFlag.Menu)) != 0; }
 
     /// create key event
     this(KeyAction action, uint keyCode, uint flags, dstring text = null) {
