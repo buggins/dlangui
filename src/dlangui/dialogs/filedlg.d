@@ -643,17 +643,26 @@ class FileDialog : Dialog, CustomGridCellAdapter {
             return true;
         }
         if (action.id == StandardAction.Open || action.id == StandardAction.OpenDirectory || action.id == StandardAction.Save) {
+            // the file name field is hidden when a directory is selected: the directory shown, also if it has no
+            // subdirectories (then the field is empty)
+            immutable bool selectsDirectory = action.id == StandardAction.OpenDirectory;
             auto baseFilename = toUTF8(_edFilename.text);
-            if (action.id == StandardAction.OpenDirectory)
+            if (selectsDirectory)
                 _filename = _path ~ dirSeparator;
             else
-                _filename = _path ~ dirSeparator ~ baseFilename;
+                _filename = selectedFilePath(_path, baseFilename);
+            // "name/" means a folder: not saved as a file "name"
+            immutable bool folderEntered = !selectsDirectory && baseFilename.length > 0 && isDirSeparator(baseFilename[$ - 1]);
 
-            if (action.id != StandardAction.OpenDirectory && exists(_filename) && isDir(_filename)) {
+            if (!selectsDirectory && exists(_filename) && isDir(_filename)) {
                 // directory name in _edFileName.text but we need file so open directory
+                _edFilename.text = ""d; // openDirectory() sets it only if there are files
                 openDirectory(_filename, null);
                 return true;
-            } else if (baseFilename.length > 0) {
+            } else if (folderEntered) {
+                showNotFoundMessage(_filename ~ dirSeparator);
+                return true;
+            } else if (baseFilename.length > 0 || selectsDirectory) {
                 Action result = _action;
                 result.stringParam = _filename;
                 // success if either selected dir & has to open dir or if selected file
@@ -672,14 +681,24 @@ class FileDialog : Dialog, CustomGridCellAdapter {
                         return true;
                     }
                 }
-                else if (!(_flags & FileDialogFlag.FileMustExist) || (exists(_filename) && isFile(_filename))) {
-                    // open dialog
+                else if (!(_flags & FileDialogFlag.FileMustExist) || (!selectsDirectory && exists(_filename))) {
+                    // open dialog; also a device or a pipe
                     close(result);
+                    return true;
+                }
+                else if (!selectsDirectory) {
+                    showNotFoundMessage(_filename);
                     return true;
                 }
             }
         }
         return super.handleAction(action);
+    }
+
+    /// the file or folder entered doesn't exist: the dialog stays open
+    protected void showNotFoundMessage(string path) {
+        window.showMessageBox(UIString.fromId("MESSAGE_ERROR"c),
+            UIString.fromRaw(format(UIString.fromId("FILE_NOT_FOUND_%s"c).value, path)));
     }
 
     /// shows question "override file?"
@@ -1171,6 +1190,62 @@ interface PathSelectedHandler {
     bool onPathSelected(string path);
 }
 
+/// The path the user means by `name`, typed while the directory `dir` is shown: a full path stays as it is, `~` is the
+/// home directory, other names are in `dir` (#1524)
+private string enteredPath(string dir, string name) {
+    if (name == "~" || name.startsWith("~/") || name.startsWith("~" ~ dirSeparator))
+        name = homePath ~ name[1 .. $];
+    version (Windows)
+        if (name.length == 2 && name[1] == ':')
+            name ~= dirSeparator; // a drive: std.path would append "D:" to `dir`
+    version (Posix) {
+        import std.algorithm.searching : canFind;
+        // ".." after a symbolic link is the parent of the link's target: left to the system
+        if (name.pathSplitter.canFind(".."))
+            return buildPath(dir, name);
+    }
+    return buildNormalizedPath(dir, name);
+}
+
+/// ditto, for the file name field: a file named `~` can be selected in the list
+private string selectedFilePath(string dir, string name) {
+    if (name == "~" && exists(buildPath(dir, name)))
+        return buildNormalizedPath(dir, name);
+    return enteredPath(dir, name);
+}
+
+unittest {
+    import std.conv : to;
+    import std.process : thisProcessID;
+    string dir = buildNormalizedPath(tempDir, "dlangui-filedialog-test-" ~ thisProcessID.to!string);
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    assert(selectedFilePath(dir, "~") == buildNormalizedPath(homePath));
+    std.file.write(buildPath(dir, "~"), "");
+    assert(selectedFilePath(dir, "~") == buildPath(dir, "~"));
+    assert(selectedFilePath(dir, "a") == buildPath(dir, "a"));
+}
+
+unittest {
+    version (Windows) {
+        assert(enteredPath(`C:\a`, `b.d`) == `C:\a\b.d`);
+        assert(enteredPath(`C:\a`, `D:\x\b.d`) == `D:\x\b.d`);
+        assert(enteredPath(`C:\a`, `D:`) == `D:\`);
+        assert(enteredPath(`C:\a`, `D:/x/b.d`) == `D:\x\b.d`);
+        assert(enteredPath(`C:\a`, `\x\b.d`) == `C:\x\b.d`);
+        assert(enteredPath(`C:\a`, `\\server\share\b.d`) == `\\server\share\b.d`);
+    } else {
+        assert(enteredPath("/a", "b.d") == "/a/b.d");
+        assert(enteredPath("/", "b.d") == "/b.d");
+        assert(enteredPath("/a", "link/../b.d") == "/a/link/../b.d"); // not "/a/b.d"
+        assert(enteredPath("/a", "./b..d") == "/a/b..d");
+        assert(enteredPath("/a", "/x/b.d") == "/x/b.d");
+        assert(enteredPath("/a", "~b") == "/a/~b"); // a file name
+    }
+    assert(enteredPath("/a", "~") == buildNormalizedPath(homePath));
+    assert(enteredPath("/a", "~/b.d") == buildNormalizedPath(homePath, "b.d"));
+}
+
 /// Panel - either path segment buttons or text editor line
 class FilePathPanel : FrameLayout {
     Listener!OnPathSelectionHandler onPathSelectionListener;
@@ -1219,7 +1294,7 @@ class FilePathPanel : FrameLayout {
         return true;
     }
     protected bool onEnterKey(EditWidgetBase editor) {
-        string fn = buildNormalizedPath(toUTF8(_edPath.text));
+        string fn = buildNormalizedPath(enteredPath(_path, toUTF8(_edPath.text)));
         if (exists(fn) && isDir(fn))
             onPathSelected(fn);
         return true;
