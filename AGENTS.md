@@ -16,7 +16,7 @@ DlangUI is a cross-platform GUI library for the D programming language.
 - The DUB package `dlangui` was owned by **Grim Maple** (`GrimMaple`); since 2026-11-24 the owner has access again and the GitHub webhook is configured: pushed tags reach code.dlang.org automatically (then listed up to 0.21.1; check with `curl -s https://code.dlang.org/api/packages/dlangui/latest`).
 - GitHub collaborators: `and3md`, `GrimMaple`, `shiche`.
 - License: Boost 1.0 (`LICENSE.txt`). Default theme icons have their own license (`LICENSE_default_theme_icons.txt`).
-- Current version: **v0.32.0** (tagged 2026-12-28 on ca148a44, annotated tag, release issue #1495, PR #1496; v0.31.2 on 869b254b (release issue #1476, PR #1477); v0.31.1 on 61fe3bc0 (release issue #1464, PR #1465); v0.31.0 on 075de06d (release issue #1457, PR #1458); v0.30.1 on 921d7c88 (release issue #1438, PR #1439); v0.30.0 on 0a050c9f (release issue #1431, PR #1432); v0.29.2 on 18aee9a6 (#1411, PR #1412); v0.29.1 on 892365b6 (#1404, PR #1405); v0.29.0 on 7ebdbd49 (annotated tag, release issue #1382, PR #1383); v0.28.0 on a3a9d635 (annotated tag, release issue #1367, PR #1368); v0.27.0 on 7bc4a389 (annotated tag, release issue #1358, PR #1359); v0.26.0 on ad6bb572 (annotated tag, release issue #1328, PR #1329); v0.25.1 on 998b24cf (annotated tag, release issue #1297, PR #1298); v0.25.0 on c6423887; v0.24.0 on 994713a3; v0.23.0 on 09111f47; v0.22.0 on d0195a31; v0.21.1 on ec6ccc27; v0.21.0 on d88b9d71; v0.20.0 on 9a5ce859; v0.19.0 on 3164e4f2; v0.18.0 on 3e535fd3; v0.17.1 on 82524e8f; v0.17.0 on bb9bd515; v0.16.1 on 26460bf2; v0.16.0 on 320c3092; v0.15.0 on 67b9ea5d; v0.14.0 on 41b0cc68; v0.13.1 on 3eb2a958; v0.13.0 on 72f9e955; v0.12.1 on 4b3f9330; v0.12.0 on 6055445c, v0.11.3 on 6c4d801c, v0.11.2 on c8e72402, v0.11.1 on 78ebe5cb, v0.11.0 on d80a2043). code.dlang.org needs ~3-40 min to list a new tag (v0.23.0: ~6 min; v0.25.0, v0.25.1, v0.26.0: ~4 min; v0.27.0, v0.28.0: ~3 min; v0.29.0: ~4 min; v0.30.1: ~5.5 min; v0.31.1: ~4 min). GitHub release notes start with a `## DlangUI vX.Y.Z` heading (the release issue holds the same notes). `views/DLANGUI_VERSION` must be updated by hand before tagging.
+- Current version: **v0.33.1** (tagged 2026-12-29 on 3bad78ef, annotated tag, release issue #1518, PR #1519; v0.33.0 on 0770760e (release issue #1513, PR #1514); v0.32.0 on ca148a44 (release issue #1495, PR #1496); v0.31.2 on 869b254b (release issue #1476, PR #1477); v0.31.1 on 61fe3bc0 (release issue #1464, PR #1465); v0.31.0 on 075de06d (release issue #1457, PR #1458); v0.30.1 on 921d7c88 (release issue #1438, PR #1439); v0.30.0 on 0a050c9f (release issue #1431, PR #1432); v0.29.2 on 18aee9a6 (#1411, PR #1412); v0.29.1 on 892365b6 (#1404, PR #1405); v0.29.0 on 7ebdbd49 (annotated tag, release issue #1382, PR #1383); v0.28.0 on a3a9d635 (annotated tag, release issue #1367, PR #1368); v0.27.0 on 7bc4a389 (annotated tag, release issue #1358, PR #1359); v0.26.0 on ad6bb572 (annotated tag, release issue #1328, PR #1329); v0.25.1 on 998b24cf (annotated tag, release issue #1297, PR #1298); v0.25.0 on c6423887; v0.24.0 on 994713a3; v0.23.0 on 09111f47; v0.22.0 on d0195a31; v0.21.1 on ec6ccc27; v0.21.0 on d88b9d71; v0.20.0 on 9a5ce859; v0.19.0 on 3164e4f2; v0.18.0 on 3e535fd3; v0.17.1 on 82524e8f; v0.17.0 on bb9bd515; v0.16.1 on 26460bf2; v0.16.0 on 320c3092; v0.15.0 on 67b9ea5d; v0.14.0 on 41b0cc68; v0.13.1 on 3eb2a958; v0.13.0 on 72f9e955; v0.12.1 on 4b3f9330; v0.12.0 on 6055445c, v0.11.3 on 6c4d801c, v0.11.2 on c8e72402, v0.11.1 on 78ebe5cb, v0.11.0 on d80a2043). code.dlang.org needs ~3-40 min to list a new tag (v0.23.0: ~6 min; v0.25.0, v0.25.1, v0.26.0: ~4 min; v0.27.0, v0.28.0: ~3 min; v0.29.0: ~4 min; v0.30.1: ~5.5 min; v0.31.1: ~4 min). GitHub release notes start with a `## DlangUI vX.Y.Z` heading (the release issue holds the same notes). `views/DLANGUI_VERSION` must be updated by hand before tagging.
 - Design is mostly inspired by the Android UI API: two-phase layout (measure, then layout), styles and themes,
   nine-patch images, XML state drawables, `layoutWidth`/`layoutHeight` set to `FILL_PARENT`/`WRAP_CONTENT`, and `layoutWeight`.
 - The library started as a D port, with heavy refactoring, of the C++ OpenGL UI framework from the Cool Reader project.
@@ -456,6 +456,9 @@ The declarations live in `platforms/common/platform.d`. The implementations live
   - Keys are looked up in the main menu and in the `acceleratorMap` of the focused widget and its parents: an action
     that is in no menu has to be added to an `acceleratorMap`.
   - On macOS the `Action` constructor adds a variant with Cmd before a default Ctrl shortcut; `addAccelerator()` doesn't.
+  - A widget that records a shortcut (a settings page) overrides `Widget.recordsShortcut` (#1499): it then gets key events
+    also for keys that type a character, in all backends.
+  - Lists and trees leave Enter and Space with Ctrl, Alt or Cmd to shortcuts (`KeyEvent.hasCommandModifier`, #1521; after v0.33.1).
   - On Windows AltGr is Ctrl+Alt: a shortcut with Ctrl+Alt can take away a character of some keyboard layouts.
 - Signals (`core/signals.d`): `Signal!Interface` and `Listener!Interface` fields such as `click`, `checkChange`, `focusChange`,
   `keyEvent`, `mouseEvent`, `onAction`.
@@ -566,6 +569,8 @@ Widget catalog, by module:
   Apps can request software rendering with `setOpenglEnabled(false)` before creating the first window; all backends
   honor it (Win32 #866, SDL/X11 #874). Subpixel text needs it (#833). example1: `--no-opengl`, and View menu items
   Screen DPI, Font Gamma, Subpixel Rendering (#860, #872) for testing rendering.
+- OpenGL 1.1 (no graphics driver, some virtual machines): `initGLSupport()` returns false if there are no shaders, and the
+  windows are drawn without OpenGL (#1506).
 - Vsync (#1434, #1435, v0.30.1; DlangIDE #433): top-level OpenGL windows ask for adaptive vsync (-1), else 1. SDL:
   `SDL_GL_SetSwapInterval` after creating each window's context. X11: `glXSwapIntervalEXT` for the window, else
   `glXSwapIntervalMESA`/`glXSwapIntervalSGI`, chosen by the extension list (`hasExtensionName()` in glsupport.d:
@@ -654,6 +659,9 @@ Widget catalog, by module:
   - `save(filename)` goes through `writeFileSafely` (`atomicSave`, `syncOnSave`); a successful save makes the file
     the content's file (#1294). Name, state and kept content are set before `markSaved()` notifies listeners. The
     stream overload doesn't change the content's file.
+- Mixed line endings (#1508, v0.33.1): `EditableContent` keeps the line ending of each line, also through undo and `reload()`.
+  `convertLineEndings()` makes them the same: an undoable edit, reported as `EditAction.ConvertLineEndings` (the text doesn't change).
+  `EditBox.showMixedLineEndings` shows a message with buttons to convert them (off by default, on in dmledit).
 - `EditBox` (#1280): `externalChangeMode` (`ignore` = default, apps opt in; `notify`; `reloadUnmodified`;
   `defaultExternalChangeMode` for all editors; dmledit and DlangIDE opt in). Checked by a 1 ms timer after the editor
   gets the focus (also on window activation) and by `checkBeforeSave()` (the save question Overwrite / Reload /
@@ -698,7 +706,7 @@ Backend feature gaps found by inspecting the code:
 
 `../dlangide` is the biggest real-world DlangUI app. Its own notes are in `../dlangide/AGENTS.md`.
 
-It depends on a dlangui version range from code.dlang.org (`~>0.32.0` since DlangIDE PR #825; `~>0.31.1` since #793, PR #794; `~>0.31.0` since #767, PR #768; `~>0.30.1` since #719, PR #720; `~>0.30.0` since
+It depends on a dlangui version range from code.dlang.org (`~>0.33.0` since DlangIDE #856, PR #857; `~>0.32.0` since PR #825; `~>0.31.1` since #793, PR #794; `~>0.31.0` since #767, PR #768; `~>0.30.1` since #719, PR #720; `~>0.30.0` since
 #712, PR #713; `~>0.29.0` since #651; `~>0.28.0` since #637, PR #643; `~>0.27.0` since
 #633, PR #636; `~>0.26.0` since #629; `~>0.25.1` since #623; git commit pins until v0.21.1, code.dlang.org listed only
 0.13.1 until 2026-11-24). After a release, raise the range in DlangIDE's four places (see its AGENTS.md) once
